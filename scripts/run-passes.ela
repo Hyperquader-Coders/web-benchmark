@@ -1,0 +1,188 @@
+#!/usr/bin/env ela
+# run-passes.ela LABEL [PASSES]: the servers suite PASSES times, twice unless given, each pass on
+# a desk this script holds for it, with the gap between two passes left to whoever shares the
+# desk (docs/SERVERS.md, Passes on a held desk). BIN, PARTS, SERVERS, QUOTAS and INFLIGHT are the
+# suite's own. TLS_ALSO names servers measured on the tls part after the suite, odin-web-gnutls
+# (kernel TLS held off) unless given; POOL_ALSO names servers measured once more on the hello part
+# at 2000m with 16 and 64 in flight, each held to all of SERVER_CPUS, odin-web and go unless
+# given. Either set to "" leaves its run out.
+#
+# Pass n writes build/LABEL-n.notes (the hold's wait, the load and the busiest processes at its
+# start, the suite's minutes and its busy lines), build/LABEL-n-suite.log,
+# build/LABEL-n-processes.log (the user's busiest processes each minute) and its results under
+# build/LABEL-n-results. It runs outside the desk's slots and must not be started through the
+# runner, whose own place the hold would wait for.
+import "bench.ela"
+
+# The gap between two passes, in seconds: the next hold is asked no sooner than GAP_LEAST after
+# a pass ended, then once no job waits on the desk, and at GAP_MOST at the latest. Asked, the
+# hold takes its turn behind what still waits, so GAP_MOST closes the door only to what comes
+# after it.
+GAP_LEAST :: 600
+GAP_MOST :: 1200
+
+# How long a hold may wait its turn, and how long it sleeps: longer than a pass, never by much.
+HOLD_WAIT :: 14400
+HOLD_SLEEP :: 7200
+
+proc clock(): string
+	return str.trim($(date -u '+%H:%M:%S UTC'))
+end proc
+
+proc seconds(): number
+	return int(str.trim($(date +%s)))
+end proc
+
+# The desk's line as show-desk-slots.ela prints it.
+proc desk_line(): string
+	out, _ = try $(show-desk-slots.ela)
+	return $out
+end proc
+
+# Whether a job of the size `whole` holds every place of the desk.
+proc holds_desk(): bool
+	places = for l in str.lines(desk_line()) when str.starts_with($l, "place"); $l
+	whole = for l in $places when "held" in $l and "whole" in $l; $l
+	return len($places) > 0 and len($whole) == len($places)
+end proc
+
+# Stops the hold by its pid file, its slot's scope, which takes everything the runner started,
+# and the sleep itself should either have left it behind.
+proc hold_stop(pid_file: string)
+	runner = ""
+	if file.exists($pid_file)
+		runner = str.trim(str.lines(file.read($pid_file))[0])
+	end if
+	try kill $pid_file
+	if $runner != ""
+		try systemctl --user stop "build-farm-slot-${runner}.scope"
+	end if
+	left, _ = try $(pgrep -af "sleep ${HOLD_SLEEP}")
+	for l in str.lines(str.trim($left))
+		pid, _, _ = str.cut($l, " ")
+		if "sleep ${HOLD_SLEEP}" in $l and "pgrep" not in $l
+			try kill pid(int($pid))
+		end if
+	end for
+end proc
+
+# Every minute while a pass measures: this user's five busiest processes, a line each with the
+# time, into `log`, so that what the suite's check names as other work can be named.
+proc processes_sample(log: string)
+	while true
+		out, _ = try $(ps -u $env.USER -o pcpu,pid,comm --sort=-pcpu --no-headers)
+		busiest = for l in str.lines($out) when not str.ends_with(str.trim($l), " ps"); str.trim($l)
+		file.append($log, "${clock()}: ${str.join(list.head($busiest, 5), "; ")}\n")
+		sleep 60
+	end while
+end proc
+
+# One pass: the hold, the start on a quiet desk, the suite, the end. False when the hold never
+# got the desk or the suite failed.
+proc pass(label: string, n: number): bool
+	top = bench.top()
+	notes = "${top}/build/${label}-${n}.notes"
+	pid_file = "${top}/build/${label}-${n}-hold.pid"
+	dir.create("${top}/build")
+	file.write($notes, "pass ${n} of ${label}\n")
+	asked = seconds()
+	file.append($notes, "hold asked ${clock()}\n")
+	run (detach = true, pid_file = $pid_file, output = "file", log_file = "${top}/build/${label}-${n}-hold.log") run-in-slot.ela --size whole -- sleep $HOLD_SLEEP
+	have = false
+	while seconds() - $asked < $HOLD_WAIT
+		if holds_desk()
+			have = true
+			break
+		end if
+		sleep 20
+	end while
+	if not $have
+		file.append($notes, "the hold did not get the desk within ${$HOLD_WAIT // 3600} hours: no pass\n")
+		hold_stop($pid_file)
+		return false
+	end if
+	file.append($notes, "hold has every place ${clock()}, after ${(seconds() - $asked) // 60} minutes\n")
+
+	# A quiet machine: the one-minute load under 1, waited for up to ten minutes.
+	began = seconds()
+	load = float(str.fields(file.read("/proc/loadavg"))[0])
+	while $load >= 1.0 and seconds() - $began < 600
+		sleep 20
+		load = float(str.fields(file.read("/proc/loadavg"))[0])
+	end while
+	file.append($notes, "load average ${str.trim(file.read("/proc/loadavg"))} at ${clock()}\n")
+	busiest, _ = try $(ps -u $env.USER -o pcpu,pid,comm --sort=-pcpu)
+	file.append($notes, "this user's busiest processes:\n${str.join(list.head(str.lines($busiest), 9), "\n")}\n")
+	if $load >= 1.0
+		file.append($notes, "the load stayed at ${load}: the pass runs all the same\n")
+	end if
+
+	started = seconds()
+	file.append($notes, "suite started ${clock()}\n")
+	log = "${top}/build/${label}-${n}-suite.log"
+	sampler = run processes_sample("${top}/build/${label}-${n}-processes.log")
+	failed = false
+	with dir $top, env.RESULTS = "build/${label}-${n}-results"
+		err = try ela scripts/run.ela servers > $log 2>&1
+		failed = $err != null
+		file.append($notes, "suite ended ${clock()}, ${(seconds() - $started) // 60} minutes, failed: ${failed}\n")
+		also = env.get("TLS_ALSO", "odin-web-gnutls")
+		if $also != ""
+			with env.PARTS = "tls", env.SERVERS = $also
+				aerr = try ela scripts/run.ela servers >> $log 2>&1
+				failed = $failed or $aerr != null
+				file.append($notes, "the tls part for ${also} ended ${clock()}, failed: ${$aerr != null}\n")
+			end with
+		end if
+		pool = env.get("POOL_ALSO", "odin-web go")
+		if $pool != ""
+			with env.PARTS = "hello", env.SERVERS = $pool, env.QUOTAS = "200", env.INFLIGHT = "16 64", env.SERVER_HOLD = "pool"
+				perr = try ela scripts/run.ela servers >> $log 2>&1
+				failed = $failed or $perr != null
+				file.append(
+					$notes,
+					"the hello part at 2000m, held to the pool, for ${pool} ended ${clock()}, failed: ${$perr != null}\n",
+				)
+			end with
+		end if
+	end with
+	kill $sampler
+	try wait $sampler
+	busy = for m in file.search($log, '^busy: '); $m['text']
+	file.append(
+		$notes,
+		"the suite's check named other work on the servers' cores in ${len($busy)} runs:\n${str.join($busy, "\n")}\n",
+	)
+	hold_stop($pid_file)
+	file.append($notes, "hold let go ${clock()}; load average ${str.trim(file.read("/proc/loadavg"))}\n")
+	return not $failed
+end proc
+
+# The gap after a pass: the desk is the others' for GAP_LEAST, then until no job waits, GAP_MOST
+# at the latest.
+proc gap()
+	ended = seconds()
+	echo "${clock()}: the desk is free; tell whoever shares it that the desk is theirs. The next hold is asked in ${$GAP_LEAST // 60} to ${$GAP_MOST // 60} minutes."
+	sleep $GAP_LEAST
+	while seconds() - $ended < $GAP_MOST and "no job waits" not in desk_line()
+		sleep 20
+	end while
+end proc
+
+if len($args) < 1
+	fail "usage: run-passes.ela LABEL [PASSES]", 2
+end if
+label = $args[0]
+passes = if len($args) > 1; int($args[1]) else 2
+all = true
+for n in range(1, $passes + 1)
+	if $n > 1
+		gap()
+	end if
+	ok = pass($label, $n)
+	all = $all and $ok
+	echo "${clock()}: pass ${n} of ${passes} ended, passed: ${ok}; notes in build/${label}-${n}.notes"
+end for
+if not $all
+	exit 1
+end if

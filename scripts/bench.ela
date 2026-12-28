@@ -1,0 +1,600 @@
+# What every suite's runner shares: where a run's results go, the transient systemd user services that hold a
+# server to a pod's CPU limit, the load client, and the line the client prints, read as data.
+
+# The repository's top, the folder above scripts/.
+proc top(): string
+	return path.dir(path.dir(reflect.script()))
+end proc
+
+# A path a setting names: as given when absolute, else below the repository's top, so it holds
+# in a service, which runs elsewhere.
+proc from_top(p: string): string
+	return if str.starts_with($p, "/"); $p else path.join(top(), $p)
+end proc
+
+# The folder of the built programs and the seed's data: BIN, or build/.
+proc bin(): string
+	return from_top(env.get("BIN", "build"))
+end proc
+
+# Whether this is a smoke run (SMOKE=1): a hundredth of each load, one measured run and no
+# warm-up, its results under build/smoke/ unless RESULTS names a folder, never results/.
+proc smoke(): bool
+	return env.get("SMOKE") == "1"
+end proc
+
+# The measured runs of each load: three, one in a smoke run.
+proc runs(): number
+	return if smoke(); 1 else 3
+end proc
+
+# n requests, a hundredth of them in a smoke run, at least `least`.
+proc scaled(n: number, least: number = 10): number
+	return if smoke(); max([$n // 100, $least]) else $n
+end proc
+
+# A list from a variable of words, or the default when it is unset or empty.
+proc words(name: string, fallback: list): list
+	given = str.fields(env.get($name))
+	return if len($given) > 0; $given else $fallback
+end proc
+
+# The folder of a suite's results: <RESULTS>/<suite> when RESULTS is set, else results/<suite>,
+# or build/smoke/<suite> in a smoke run.
+proc results_dir(suite: string): string
+	given = env.get("RESULTS")
+	base = if $given != ""; from_top($given) else if smoke(); "${top()}/build/smoke" else "${top()}/results"
+	return "$base/$suite"
+end proc
+
+# A results file's path in folder that no file holds: <UTC minute><tail>.tsv; to the second when
+# that is taken, as for a run that waited for the one before it; then <second>-2<tail>.tsv, -3
+# and on.
+proc results_name(folder: string, tail: string): string
+	out = "$folder/$(date -u +%Y-%m-%dT%H%MZ)${tail}.tsv"
+	if not file.exists($out)
+		return $out
+	end if
+	second = $(date -u +%Y-%m-%dT%H%M%SZ)
+	out = "$folder/${second}${tail}.tsv"
+	n = 2
+	while file.exists($out)
+		out = "$folder/${second}-${n}${tail}.tsv"
+		n = $n + 1
+	end while
+	return $out
+end proc
+
+# Writes text to a new file at file_path, and fails when anything is there: the text goes to a
+# file beside it, hard-linked to file_path, which ln never does over a file.
+proc create_new(file_path: string, text: string)
+	tmp = "${path.dir($file_path)}/.${path.base($file_path)}.new"
+	file.write($tmp, $text)
+	defer file.delete($tmp)
+	err = try ln -T $tmp $file_path 2> /dev/null
+	if $err != null
+		fail "$file_path is there already: a run never overwrites one"
+	end if
+end proc
+
+# The results file of one run of a suite, with the machine line (machine()) after "# ", a line
+# for each of made (made_line()) and its header line written: <UTC minute>-<part>.tsv in
+# results_dir(), or <UTC minute>.tsv with no part, named by results_name(), never one there
+# already.
+proc results_file(suite: string, part: string, header: list, made: list = []): string
+	base = results_dir($suite)
+	dir.create($base)
+	tail = if $part == ""; "" else "-$part"
+	out = results_name($base, $tail)
+	create_new($out, "# ${machine()}\n${str.join($made, "")}${str.join($header, "\t")}\n")
+	return $out
+end proc
+
+# What built bin()'s programs, by name: the build step's built.tsv, a line a program, its name,
+# a tab, its version. A folder without it is refused: a figure is never read without what made it.
+proc built(): map
+	at = "${bin()}/built.tsv"
+	if not file.exists($at)
+		fail "${bin()} does not say what built its programs (no built.tsv): run-step.ela build writes it", 2
+	end if
+	out = {}
+	for l in str.lines(str.trim(file.read($at)))
+		name, version, _ = str.cut($l, "\t")
+		out[$name] = $version
+	end for
+	return $out
+end proc
+
+# A results file's line for what made a program measured: "# made", its name in the table, its
+# version and its program, tabs between; a program below the repository's top by its path from
+# there, so a results file names no folder of the machine's.
+proc made_line(name: string, version: string, program: string): string
+	shown = str.trim_prefix($program, "${top()}/")
+	return "# made\t${name}\t${version}\t${shown}\n"
+end proc
+
+# The folder of the suite's own GnuTLS, unauthed-gnutls-1's, which every odin-web program here
+# links and loads.
+proc gnutls_lib(): string
+	return "/usr/lib/unauthed-gnutls-1"
+end proc
+
+# The GnuTLS an odin-web program loads, as "GnuTLS <its package's version> (<its file>)". One
+# that loads another than unauthed-gnutls-1's stops the run.
+proc gnutls_of(program: string): string
+	lib = ""
+	for l in str.lines($(ldd $program))
+		words = str.fields($l)
+		if len($words) > 2 and str.starts_with($words[0], "libgnutls.so")
+			lib = $words[2]
+		end if
+	end for
+	if not str.starts_with($lib, "${gnutls_lib()}/")
+		fail "$program loads the GnuTLS '${lib}', not unauthed-gnutls-1's in ${gnutls_lib()}: run-step.ela build links the suite's own", 2
+	end if
+	version = str.trim($(dpkg-query -W '-f=${Version}' unauthed-gnutls-1))
+	return "GnuTLS $version (${lib})"
+end proc
+
+# The made line of an odin-web program measured under name: odin-web's commit and compiler as
+# the build wrote them down (built()), the GnuTLS it loads, and note after them.
+proc odin_web_made(name: string, program: string, note: string = ""): string
+	odin_web = built()["odin-web"]
+	if str.starts_with($odin_web, "no commit")
+		fail "${bin()} was built from an odin-web that is no git checkout, so no commit names it: nothing is measured on it", 2
+	end if
+	version = "odin-web ${odin_web}, ${gnutls_of($program)}${note}"
+	return made_line($name, $version, $program)
+end proc
+
+# A results file's versions as the block every table starts with, the same words each time:
+# each program measured, what made it and where it is. A file that names none prints no table:
+# a figure is never shown without what made it.
+proc made_print(file_path: string)
+	made = read_made($file_path)
+	if len($made) == 0
+		fail "$file_path names no version of what it measured (no # made line): no table is printed from it", 2
+	end if
+	echo md_row(["measured", "version", "program"])
+	echo md_row(["---", "---", "---"])
+	for m in $made
+		echo md_row($m)
+	end for
+	echo ""
+end proc
+
+# The made lines of a results file, each as [name, version, program].
+proc read_made(file_path: string): list
+	out = []
+	for l in str.lines(file.read($file_path))
+		if str.starts_with($l, "# made\t")
+			out = list.append($out, list.tail(str.split($l, "\t"), 3))
+		end if
+	end for
+	return $out
+end proc
+
+# Appends one row to a results file.
+proc results_add(file_path: string, row: list)
+	cells = for c in $row; "$c"
+	file.append($file_path, "${str.join($cells, "\t")}\n")
+end proc
+
+# The folder a server's standard error goes to: build/logs/.
+proc logs(): string
+	d = "${top()}/build/logs"
+	dir.create($d)
+	return $d
+end proc
+
+# The cpus the measured programs take theirs from: SERVER_CPUS, or 0,2,4,6, one hardware thread
+# of each of four cores, their SMT siblings left to nothing of a run's, since a sibling's work
+# slows a program on its core.
+proc server_cpus(): string
+	return env.get("SERVER_CPUS", "0,2,4,6")
+end proc
+
+# How a measured service is held to cpus: "quota", to as many as its quota rounds up to, unless
+# SERVER_HOLD says "pool", to all of server_cpus(), as a pod with a CPU limit and no cpus of its
+# own runs on a node.
+proc server_hold(): string
+	hold = env.get("SERVER_HOLD", "quota")
+	if $hold not in ["quota", "pool"]
+		fail "SERVER_HOLD is $hold: quota or pool", 2
+	end if
+	return $hold
+end proc
+
+# How the machine line says a hold, server_hold's "quota" or "pool".
+proc hold_words(hold: string): string
+	return if $hold == "pool"; "each held to all of them" else "each held to its quota's"
+end proc
+
+# The cpus of the slot-th measured service of a run (0 the first), held to quota percent of a
+# CPU: as many of server_cpus() as the quota rounds up to, 1 at quota 0, the slots side by side;
+# all of server_cpus() when server_hold() is "pool", which takes one service at a time.
+# Few cpus keep each busy enough that its clock stays up; spread over more, a small server's
+# runs move further apart.
+proc service_cpus(quota: number, slot: number): string
+	pool = cpu_list(server_cpus())
+	if server_hold() == "pool"
+		if $slot > 0
+			fail "SERVER_HOLD=pool holds one service to all of SERVER_CPUS: no place for service ${$slot + 1}", 2
+		end if
+		return server_cpus()
+	end if
+	need = max([($quota + 99) // 100, 1])
+	at = $slot * $need
+	if $at + $need > len($pool)
+		fail "SERVER_CPUS (${server_cpus()}) holds ${len($pool)} cpus, too few for ${$slot + 1} services of ${$need} each", 2
+	end if
+	cpus = for c in $pool[$at:$at + $need]; "$c"
+	return str.join($cpus, ",")
+end proc
+
+# The cpus the load client and the probe's upstream run on: CLIENT_CPUS, or 8-15, four other
+# cores whole.
+proc client_cpus(): string
+	return env.get("CLIENT_CPUS", "8-15")
+end proc
+
+# The cpus a taskset list names, as numbers: "0,2,8-11".
+proc cpu_list(spec: string): list
+	out = []
+	for part in str.split($spec, ",")
+		lo, hi, found = str.cut($part, "-")
+		last = if $found; int($hi) else int($lo)
+		for c in range(int($lo), $last + 1)
+			out = list.append($out, $c)
+		end for
+	end for
+	return $out
+end proc
+
+# The cpus that share a core with any of cpus, those cpus included.
+proc cores_of(cpus: list): list
+	out = []
+	for c in $cpus
+		sibs = str.trim(file.read("/sys/devices/system/cpu/cpu${c}/topology/thread_siblings_list"))
+		out = list.unique(list.concat($out, cpu_list($sibs)))
+	end for
+	return list.sort($out)
+end proc
+
+# The cpus whose other work a run records: the servers' cpus and their SMT siblings.
+proc watched(): list
+	return cores_of(cpu_list(server_cpus()))
+end proc
+
+# Each cpu's time spent running tasks so far (user, nice and system, not interrupts), in
+# microseconds, by cpu number as text.
+proc busy_usec(): map
+	tick = 1_000_000 // int($(getconf CLK_TCK))
+	out = {}
+	for line in str.lines(file.read("/proc/stat"))
+		f = str.fields($line)
+		if len($f) > 4 and str.starts_with($f[0], "cpu") and $f[0] != "cpu"
+			out[$f[0][3:]] = (int($f[1]) + int($f[2]) + int($f[3])) * $tick
+		end if
+	end for
+	return $out
+end proc
+
+# Other work on the watched cpus between two busy_usec readings `seconds` apart, as a percent of
+# their time: what ran there less own_usec, the measured services' own CPU time.
+proc other_pct(before: map, after: map, own_usec: number, seconds: number): number
+	cpus = watched()
+	used = 0
+	for c in $cpus
+		used = $used + $after["$c"] - $before["$c"]
+	end for
+	pct = float($used - $own_usec) / ($seconds * 1_000_000 * len($cpus)) * 100
+	return max([$pct, 0.0])
+end proc
+
+# The machine as a run meets it, one line: the governor, the energy preference and turbo of the
+# servers' first cpu, "-" for one the machine does not have, as a sandbox has none; the cpus,
+# and the load average.
+proc machine(): string
+	c = cpu_list(server_cpus())[0]
+	freq = "/sys/devices/system/cpu/cpu${c}/cpufreq"
+	gov_file = "$freq/scaling_governor"
+	gov = if file.exists($gov_file); str.trim(file.read($gov_file)) else "-"
+	epp_file = "$freq/energy_performance_preference"
+	epp = if file.exists($epp_file); str.trim(file.read($epp_file)) else "-"
+	nt = "/sys/devices/system/cpu/intel_pstate/no_turbo"
+	turbo = if not file.exists($nt); "-" else if str.trim(file.read($nt)) == "1"; "off" else "on"
+	load = str.join(list.head(str.fields(file.read("/proc/loadavg")), 3), " ")
+	return "governor $gov, energy preference $epp, turbo $turbo, servers on cpus ${server_cpus()}, ${hold_words(server_hold())}, client on ${client_cpus()}, awake ${env.get("AWAKE_CPU", "23")}, load average $load"
+end proc
+
+# Fails when the servers' and the client's cpus share a core, or when other work holds more than
+# a tenth of the watched cpus over two seconds, unless BUSY_OK=1 or in a smoke run; prints the
+# machine line.
+proc machine_check()
+	servers = cores_of(cpu_list(server_cpus()))
+	shared = for c in cpu_list(client_cpus()) when $c in $servers; "$c"
+	if len($shared) > 0
+		fail "cpus ${str.join($shared, ",")} of CLIENT_CPUS share a core with SERVER_CPUS: the client would slow the servers", 2
+	end if
+	b0 = busy_usec()
+	sleep 2
+	pct = other_pct($b0, busy_usec(), 0, 2.0)
+	echo "machine: ${machine()}; other work on the servers' cores ${text.number($pct, 0)} %"
+	if $pct > 10 and env.get("BUSY_OK") != "1" and not smoke()
+		cpus = for c in watched(); "$c"
+		fail "other work holds ${text.number($pct, 0)} % of the servers' cores (cpus ${str.join($cpus, ",")}); run when it ends, or with BUSY_OK=1 to measure anyway", 75
+	end if
+end proc
+
+# Starts a loop that keeps AWAKE_CPU (23 unless set; "none" for none) busy at nice 19 for the
+# whole run, and gives its unit, or "" for none. With every core idle between a server's bursts
+# the processor idles whole, and the server's next burst runs slower at the same core clock,
+# so a run moved with whatever else the machine ran. The cpu is one neither the servers' cores
+# nor the client's hold.
+proc awake_start(): string
+	cpu = env.get("AWAKE_CPU", "23")
+	if $cpu == "none"
+		return ""
+	end if
+	used = list.concat(watched(), cpu_list(client_cpus()))
+	if int($cpu) in $used
+		fail "AWAKE_CPU $cpu is one of the servers' cores or the client's cpus", 2
+	end if
+	unit = unit_name("awake")
+	unit_start(
+		$unit,
+		0,
+		$cpu,
+		["/usr/bin/nice", "-n", "19", "/usr/bin/sh", "-c", "while :; do :; done"],
+		"/dev/null",
+	)
+	return $unit
+end proc
+
+# Warns when a run met other work on the servers' cores past 5 %.
+proc busy_warn(what: string, pct: number)
+	if $pct > 5
+		warn "busy: $what met other work on the servers' cores, ${text.number($pct, 0)} % of them"
+	end if
+end proc
+
+# A unit name of its own for a service: benchmarks-<what>-<random>.
+proc unit_name(what: string): string
+	return "benchmarks-$what-${rand.int(1_000_000_000)}"
+end proc
+
+# The cgroup of a transient user service.
+proc unit_dir(unit: string): string
+	uid = $(id -u)
+	return "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/${unit}.service"
+end proc
+
+# Starts cmd as a transient systemd user service on cpus, held to quota percent of a CPU, what a
+# pod's CPU limit sets (the cgroup's cpu.max), or to none at quota 0; its standard error goes to
+# err_file, an absolute path. taskset holds it to the cpus: systemd's AllowedCPUs needs the cpuset
+# controller, which a user's services are not given, and does nothing there. systemd-run returns once the service is started, and the service
+# is stopped by its unit name (unit_stop), so nothing outlives a run. cmd names its program by
+# its full path, or through env, which also sets its environment: the service gets the user
+# manager's, not this script's. props are more of systemd-run's arguments, as perf_props() gives.
+proc unit_start(
+	unit: string,
+	quota: number,
+	cpus: string,
+	cmd: list,
+	err_file: string,
+	props: list = [],
+)
+	limit = if $quota > 0; ["-p", "CPUQuota=${quota}%"] else []
+	systemd-run --user -q --collect --unit=$unit $limit $props -p StandardOutput=null -p StandardError=file:$err_file /usr/bin/taskset -c $cpus $cmd
+end proc
+
+# The events perf stat counts: PERF_EVENTS, a comma-separated list as perf's -e takes it, or
+# cycles, instructions, branch misses and cache misses, each in user space alone (:u), which a
+# user may count at perf_event_paranoid 2.
+proc perf_events(): string
+	return env.get("PERF_EVENTS", "cycles:u,instructions:u,branch-misses:u,cache-misses:u")
+end proc
+
+# Whether a server runs under perf stat (PERF_STAT=1).
+proc perf_stat(): bool
+	return env.get("PERF_STAT") == "1"
+end proc
+
+# Fails, exit 2, unless perf is installed and the kernel lets a user count events: a server
+# that perf cannot count would never start.
+proc perf_check()
+	if path.program("perf") == ""
+		fail "PERF_STAT=1 needs perf, which is not installed", 2
+	end if
+	level = int(str.trim(file.read("/proc/sys/kernel/perf_event_paranoid")))
+	if $level > 2
+		fail "PERF_STAT=1: kernel.perf_event_paranoid is $level, and a user counts events at 2 or below (sudo sysctl kernel.perf_event_paranoid=2)", 2
+	end if
+end proc
+
+# cmd under perf stat, which writes its counts of perf_events() to out_file as comma-separated
+# values (-x,) when cmd ends.
+proc perf_wrap(cmd: list, out_file: string): list
+	return list.concat(
+		[path.program("perf"), "stat", "-x,", "-o", $out_file, "-e", perf_events(), "--"],
+		$cmd,
+	)
+end proc
+
+# The unit properties a perf_wrap() command needs: unit_stop's signal is SIGINT, on which perf
+# stat writes its counts once the server it counts has ended; on SIGTERM, systemd's default,
+# perf ends without writing them.
+proc perf_props(): list
+	return ["-p", "KillSignal=SIGINT"]
+end proc
+
+# Stops a service unit_start started; one already gone is no error.
+proc unit_stop(unit: string)
+	try systemctl --user stop "${unit}.service" 2> /dev/null
+end proc
+
+# The CPU time a service has used, in microseconds: its cpu.stat's usage_usec.
+proc cpu_usec(unit: string): number
+	for line in str.lines(file.read("${unit_dir($unit)}/cpu.stat"))
+		f = str.fields($line)
+		if len($f) == 2 and $f[0] == "usage_usec"
+			return int($f[1])
+		end if
+	end for
+	fail "no usage_usec in ${unit_dir($unit)}/cpu.stat"
+end proc
+
+# The load client on the client's cpus, with its arguments, sampling the frequency of cpus, the
+# measured services' (-mhz). It runs as a transient user service, so it runs at the user
+# manager's priority, not heavy's nice 19, which would leave it a build's equal on its cpus.
+proc client(extra: list, cpus: string): list
+	return list.concat(
+		[
+			"systemd-run",
+			"--user",
+			"--pipe",
+			"--wait",
+			"-q",
+			"--collect",
+			"/usr/bin/taskset",
+			"-c",
+			client_cpus(),
+			"${bin()}/client",
+			"-mhz",
+			$cpus,
+		],
+		$extra,
+	)
+end proc
+
+# Fails unless nothing answers url yet: a server left running would be measured instead.
+proc port_free(url: string, ca: list)
+	if answers($url, $ca, "0s")
+		fail "$url already answers: a server was left running"
+	end if
+end proc
+
+# Whether url answers GET / with 200 within the time given.
+proc answers(url: string, ca: list, within: string): bool
+	cl = "${bin()}/client"
+	err = try $cl -wait $within $ca $url
+	return $err == null
+end proc
+
+# Waits up to 20 s for url to answer GET / with 200; fails naming the log otherwise.
+proc wait_ready(url: string, ca: list, err_file: string)
+	if not answers($url, $ca, "20s")
+		fail "the server never answered on $url: $err_file says why"
+	end if
+end proc
+
+# The client's line as data: rate, p50, p90, p99, bad, mb_s, and probes, probe_p50, probe_p99,
+# probe_max, probe_fail with -probe, mem_peak with -mem, mhz with -mhz; a figure the line lacks
+# is "".
+proc parse_line(line: string): map
+	f = str.fields($line)
+	if len($f) < 11 or not str.ends_with($f[0], "/s")
+		fail "the client printed no result: $line"
+	end if
+	out = {
+		"rate": str.trim_suffix($f[0], "/s"),
+		"p50": $f[2],
+		"p90": $f[4],
+		"p99": $f[6],
+		"bad": int($f[8]),
+		"mb_s": $f[10],
+		"probes": "",
+		"probe_p50": "",
+		"probe_p99": "",
+		"probe_max": "",
+		"probe_fail": "",
+		"mem_peak": "",
+		"mhz": "",
+	}
+	at = 11
+	if len($f) > 20 and $f[11] == "probe"
+		out["probes"] = $f[12]
+		out["probe_p50"] = $f[14]
+		out["probe_p99"] = $f[16]
+		out["probe_max"] = $f[18]
+		out["probe_fail"] = $f[20]
+		at = 21
+	end if
+	if len($f) > $at + 1 and $f[$at] == "mem_peak"
+		out["mem_peak"] = $f[$at + 1]
+		at = $at + 2
+	end if
+	if len($f) > $at + 1 and $f[$at] == "mhz"
+		out["mhz"] = $f[$at + 1]
+	end if
+	return $out
+end proc
+
+# The median of three runs' rows by the column `by`, their rate unless named: the run, not a
+# median of each column apart, and of runs that tie the earliest.
+proc median_row(rows: list, by: string = "rate"): map
+	values = for r in $rows; float($r[$by])
+	order = list.sort($values)
+	want = $order[(len($order) - 1) // 2]
+	for r in $rows
+		if float($r[$by]) == $want
+			return $r
+		end if
+	end for
+	return $rows[0]
+end proc
+
+# A results file's rows as maps by its header's names; a line that starts with "#" is a note.
+proc read_tsv(file_path: string): list
+	all = str.lines(str.trim(file.read($file_path)))
+	lines = for l in $all when not str.starts_with($l, "#"); $l
+	names = str.split($lines[0], "\t")
+	rows = []
+	for line in list.tail($lines, len($lines) - 1)
+		cells = str.split($line, "\t")
+		row = {}
+		for i, name in $names
+			row[$name] = if $i < len($cells); $cells[$i] else ""
+		end for
+		rows = list.append($rows, $row)
+	end for
+	return $rows
+end proc
+
+# How far the rows spread in the column `by`, their rate unless named: the fastest less the
+# slowest over the median, in percent, with "busy" after it when any met other work on the
+# servers' cores past 5 % (other_pct).
+proc spread(rows: list, by: string = "rate"): string
+	values = for r in $rows; float($r[$by])
+	values = list.sort($values)
+	mid = $values[(len($values) - 1) // 2]
+	pct = if $mid > 0; ($values[len($values) - 1] - $values[0]) / $mid * 100 else 0.0
+	busy = for r in $rows when $r["other_pct"] != "" and float($r["other_pct"]) > 5; $r
+	tail = if len($busy) > 0; ", busy" else ""
+	return "${text.number($pct, 1)} %${tail}"
+end proc
+
+# The rows grouped by the values of the named columns, in the order first seen: a list of
+# [key, rows].
+proc group(rows: list, by: list): list
+	keys = []
+	groups = {}
+	for r in $rows
+		parts = for b in $by; $r[$b]
+		key = str.join($parts, "\t")
+		if $key not in $groups
+			keys = list.append($keys, $key)
+			groups[$key] = []
+		end if
+		groups[$key] = list.append($groups[$key], $r)
+	end for
+	out = for k in $keys; [$k, $groups[$k]]
+	return $out
+end proc
+
+# One Markdown table row.
+proc md_row(cells: list): string
+	texts = for c in $cells; "$c"
+	return "| ${str.join($texts, " | ")} |"
+end proc

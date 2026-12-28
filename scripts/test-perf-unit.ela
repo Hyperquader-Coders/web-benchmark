@@ -1,0 +1,34 @@
+#!/usr/bin/env ela
+# test-perf-unit.ela: sleep under perf stat in a user unit, stopped as a run stops a server, and
+# its counts read: the desk's check-perf-unit step, as a farm sandbox has neither perf's events nor
+# a user's systemd. Each it needs and lacks fails it, saying what to set or install.
+import "bench.ela"
+
+@main
+@help("runs sleep under perf stat in a user unit and reads its counts")
+proc test_perf_unit()
+	if path.program("perf") == ""
+		fail "test-perf-unit: perf is not installed: run-step.ela init-packages installs linux-tools-generic"
+	end if
+	level = int(str.trim(file.read("/proc/sys/kernel/perf_event_paranoid")))
+	if $level > 2
+		fail "test-perf-unit: perf_event_paranoid is $level, and perf counts a user's events at 2 or less: sudo sysctl -w kernel.perf_event_paranoid=2"
+	end if
+	err = try systemctl --user show-environment > /dev/null 2>&1
+	if $err != null
+		fail "test-perf-unit: the user's systemd does not answer: it runs from a desk session"
+	end if
+	work = dir.temp()
+	defer dir.delete($work, recursive = true)
+	out = "$work/sleep.perf"
+	unit = bench.unit_name("test-perf")
+	defer bench.unit_stop($unit)
+	cmd = bench.perf_wrap(["/usr/bin/sleep", "30"], $out)
+	bench.unit_start($unit, 0, "0", $cmd, "$work/err", bench.perf_props())
+	sleep 1
+	bench.unit_stop($unit)
+	if not file.exists($out) or "instructions" not in file.read($out)
+		fail "test-perf-unit: perf stat wrote no counts in a unit: ${file.read("$work/err")}"
+	end if
+	echo "test-perf-unit: passed"
+end proc

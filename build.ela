@@ -1,0 +1,250 @@
+extends "lib:farm/project-templates/kinds/benchmark.ela"
+follows "lib:farm/project-templates/kinds/build.elah"
+
+# What benchmarks is and needs: BUILD_PACKAGES is what building every program measured, the
+# client and the seed needs, TEST_PACKAGES what only its own checks need. A run checks and builds;
+# the suites need the machine to themselves and run by hand (README). project-templates'
+# kinds/build.elah declares each name.
+@override
+NAME :: "web-benchmark"
+
+@override
+VERSION :: "0.1.0"
+
+@override
+SUMMARY :: "Servers, a reverse proxy, templates and languages measured alike, under one load"
+
+@override
+TAGS :: ["ai-assisted", "benchmark", "go", "odin", "odin-web"]
+
+@override
+LICENSE :: "BSD-3-Clause"
+
+@override
+LICENSE_TEMPLATE :: true
+
+@override
+COPYRIGHT_HOLDER :: "Andre Bremer <hyperquader@gmail.com>, https://hyperquader.com"
+
+@override
+COPYRIGHT_YEAR :: "2025"
+
+@override
+MAINTAINER :: "Andre Bremer <hyperquader@gmail.com>"
+
+# The libraries the Odin programs import (odin_config).
+@override
+SOURCES :: {
+	"farm": {
+		"project-templates": "https://github.com/Hyperquader-Coders/project-templates",
+	},
+	"unauthed": {
+		"odin-fileref": "https://github.com/Hyperquader-Coders/odin-fileref",
+		"odin-fs": "https://github.com/Hyperquader-Coders/odin-fs",
+		"odin-llhttp": "https://github.com/Hyperquader-Coders/odin-llhttp",
+		"odin-gnutls": "https://github.com/Hyperquader-Coders/odin-gnutls",
+		"odin-glibc": "https://github.com/Hyperquader-Coders/odin-glibc",
+		"odin-libpsl": "https://github.com/Hyperquader-Coders/odin-libpsl",
+		"odin-sqlite": "https://github.com/Hyperquader-Coders/odin-sqlite",
+		"odin-md4c": "https://github.com/Hyperquader-Coders/odin-md4c",
+		"odin-web": "https://github.com/Hyperquader-Coders/odin-web",
+		"odin-json": "https://github.com/Hyperquader-Coders/odin-json",
+		"odin-text": "https://github.com/Hyperquader-Coders/odin-text",
+		"odin-time": "https://github.com/Hyperquader-Coders/odin-time",
+		"odin-toml": "https://github.com/Hyperquader-Coders/odin-toml",
+		"odin-zlib-ng": "https://github.com/Hyperquader-Coders/odin-zlib-ng",
+	},
+}
+
+# fitz builds the Odin programs; gcc builds go-sqlite3's C for the Go app server.
+# unauthed-gnutls-1-dev: the suite's own GnuTLS, which the odin-web servers link and load
+# (GNUTLS_LIB), as the programs that ship do. Go is the go kind's own package, unauthed-golang-1
+# (its KIND_PACKAGES), whose go builds every Go program here (go_call).
+@override
+BUILD_PACKAGES :: [
+	"fitz",
+	"gcc",
+	"unauthed-llhttp-1-dev",
+	"unauthed-md4c-1-dev",
+	"unauthed-gnutls-1-dev",
+	"libpsl-dev",
+	"libsqlite3-dev",
+]
+
+# odin-web loads zlib-ng at run time, so nothing links it and dpkg-shlibdeps cannot see it.
+@override
+RUNTIME :: list.append($parent.RUNTIME, "unauthed-zlib-ng-1")
+
+# unauthed-gnutls-1: the GnuTLS the odin-web servers load, with kernel TLS;
+# unauthed-nodejs-1: the Node the servers suite's node server runs on, by its full path
+# (scripts/servers.ela, NODE); systemd, whose systemd-run and systemctl scripts/bench.ela runs
+# each server in a unit with, and which the check step's scripts/test-settings.ela drives.
+@override
+TEST_PACKAGES :: ["unauthed-gnutls-1", "unauthed-nodejs-1", "systemd"]
+
+# linux-tools-generic: perf, which the desk's check-perf-unit runs a unit under.
+@override
+DESK_PACKAGES :: ["linux-tools-generic"]
+
+# The benchmarks, each suite and all of them, and check-perf-unit, the test of the perf stat a
+# benchmark's PERF_STAT=1 wraps each server in: by hand on a desk, never ci or the farm, whose
+# sandbox has no perf events and no user's systemd.
+@override
+MANUAL :: list.append($parent.MANUAL, "servers", "proxy", "templates", "language", "all", "check-perf-unit")
+
+# The folders of llhttp and of the suite's own GnuTLS, each off the linker's path: first on the
+# link and the run path of every Odin program here. GnuTLS's soname is Ubuntu's, so the run path
+# is what makes a server load the suite's.
+LLHTTP_LIB :: "/usr/lib/unauthed-llhttp-1"
+GNUTLS_LIB :: "/usr/lib/unauthed-gnutls-1"
+
+# What built BIN's programs, in BIN: a line a program measured, its name, a tab, its version.
+# A servers run writes them at the head of its results and refuses a folder without the file.
+BUILT :: "built.tsv"
+
+# The Odin programs measured: each source folder and the binary it builds in BIN.
+ODIN_PROGRAMS :: {
+	"servers/odin-web/hello": "odin-web-hello",
+	"servers/odin-web/app": "odin-web-app",
+	"proxy/echo": "proxy-echo",
+	"proxy/front": "proxy-front",
+	"templates/text": "templates-text",
+}
+
+# The suites, each run by hand with the machine to itself, under heavy, and its time limit.
+SUITES :: {
+	"servers": "600m",
+	"proxy": "60m",
+	"templates": "10m",
+	"language": "10m",
+}
+
+# The kind's check, then the run lock's test, the settings' and the tables'.
+@override
+proc check()
+	parent.check()
+	ela scripts/test-lock.ela
+	ela scripts/test-settings.ela
+	ela scripts/test-tables.ela
+end proc
+
+# sleep under perf stat in a user unit, its counts read (scripts/test-perf-unit.ela), on a desk:
+# perf counts a user's events at perf_event_paranoid 2 or less, which sudo sysctl -w
+# kernel.perf_event_paranoid=2 sets until the next boot.
+proc check_perf_unit()
+	ela scripts/test-perf-unit.ela
+end proc
+
+# Every program measured, the client and the seed, then the seed's data, into BIN (build/ unless
+# set), so two compilers' builds (ODIN names the Odin compiler) sit side by side; the libraries
+# from odin_config (a worktree of odin-web through the runner's --source). The Go programs are built as the kind's build
+# builds them, into BIN in place of build/.
+@override
+proc build()
+	bin = env.get("BIN", "build")
+	dir.create($bin)
+	go_call("build", "-o", "$bin/", "./...")
+	odin = env.get("ODIN", "fitz")
+	flags = odin_config()
+	link = "-extra-linker-flags:-L$LLHTTP_LIB -Wl,-rpath,$LLHTTP_LIB -L$GNUTLS_LIB -Wl,-rpath,$GNUTLS_LIB"
+	for src, out in $ODIN_PROGRAMS
+		$odin build $src $flags -o:speed $link -out:$bin/$out
+	end for
+	go_call("build", "-o", "$bin/go-hello", "./servers/go/hello")
+	go_call("build", "-o", "$bin/go-app", "./servers/go/app")
+	file.write("$bin/$BUILT", "odin-web\t${odin_web_version($odin)}\ngo\t${go_version_of("$bin/go-hello")}\n")
+	$bin/seed $bin/data
+end proc
+
+# What built.tsv says of an odin-web whose source is no git checkout, as a run's may be: the
+# programs build, and a servers run refuses to measure them (scripts/bench.ela, odin_web_made).
+UNKNOWN_COMMIT :: "no commit"
+
+# odin-web as the Odin programs were built from it: its source's commit, "changed" after it where
+# its tree holds work no commit has, and the compiler's own version line.
+proc odin_web_version(odin: string): string
+	folder = ""
+	for l in data.libraries(own_data(), [])
+		name, at, _ = str.cut($l, " ")
+		if $name == "odin-web"
+			folder = $at
+		end if
+	end for
+	if $folder == ""
+		fail "build: SOURCES names no odin-web"
+	end if
+	built_by = "built by ${str.trim($($odin version))}"
+	commit, err = try $(git -C $folder rev-parse --short HEAD)
+	if $err != null
+		return "$UNKNOWN_COMMIT, $built_by"
+	end if
+	changed = if str.trim($(git -C $folder status --porcelain)) == ""; "" else ", changed"
+	return "${str.trim($commit)}${changed}, $built_by"
+end proc
+
+# The Go a Go program was built by, as unauthed-golang-1's go reads it from the program itself.
+proc go_version_of(program: string): string
+	bin = go_bin()
+	with env.GOROOT = path.dir($bin)
+		_, version, _ = str.cut(str.trim($("$bin/go" version $program)), ": ")
+		return $version
+	end with
+end proc
+
+# The Odin programs' fitz config, build/fitz-servers.toml: each library the walk of SOURCES reaches,
+# at its checkout (a --source worktree too), as fitz reads it with --config; the benchmark's kind is
+# no Odin kind, so no fitz.toml is committed.
+proc odin_config(): list
+	dir.create("build")
+	at = path.absolute("build/fitz-servers.toml")
+	lines = []
+	for l in data.libraries(own_data(), [])
+		name, folder, _ = str.cut($l, " ")
+		lines = list.append($lines, "$name = \"$folder\"")
+	end for
+	file.write(
+		$at,
+		"# build/fitz-servers.toml: the libraries the Odin servers import.\n\n[collections]\n${str.join(list.sort($lines), "\n")}\n",
+	)
+	return ["--config", $at]
+end proc
+
+# One suite, built first, under heavy with its time limit (scripts/run.ela).
+proc suite(name: string)
+	build()
+	heavy = env.get("HEAVY", "${templates_dir()}/scripts/run-heavy-job.ela")
+	$heavy -w -t $SUITES[$name] -- ela scripts/run.ela $name
+end proc
+
+# odin-web's server beside Go's and Node's: hello, one, app, tls, probe, uploads (PARTS=,
+# SERVERS=, QUOTAS=, INFLIGHT=; docs/SERVERS.md).
+proc servers()
+	suite("servers")
+end proc
+
+# odin-web's reverse proxy against the same server direct, HTTP, HTTPS and WebSockets, at 500m
+# (SCHEMES=, LOADS=, QUOTAS=, INFLIGHT=; docs/PROXY.md).
+proc proxy()
+	suite("proxy")
+end proc
+
+# A template engine rendering one template many times (docs/TEMPLATES.md).
+proc templates()
+	suite("templates")
+end proc
+
+# The same small jobs in bash, Python and ela (docs/LANGUAGE.md).
+proc language()
+	suite("language")
+end proc
+
+# Every suite in turn: servers, proxy, templates, language.
+proc all()
+	build()
+	heavy = env.get("HEAVY", "${templates_dir()}/scripts/run-heavy-job.ela")
+	limit = 0
+	for name, t in $SUITES
+		limit = $limit + int(str.trim_suffix($t, "m"))
+	end for
+	$heavy -w -t "${limit}m" -- ela scripts/run.ela all
+end proc

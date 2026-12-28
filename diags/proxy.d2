@@ -1,0 +1,22 @@
+# How the proxy suite is wired, direct and through odin-web's web_reverse; shown in docs/PROXY.md.
+direction: right
+
+client: "client\ncpus 8-15\n-check" {shape: rectangle}
+
+direct: "direct" {
+  echo: "proxy-echo\n500m, cpu 0\nHTTP or HTTPS"
+}
+
+proxied: "through the proxy" {
+  front: "proxy-front\nweb_reverse\n500m, cpu 2\nHTTP or HTTPS"
+  echo: "proxy-echo\n500m, cpu 0\nplain HTTP"
+  front -> echo: "forwards: send all,\nX-Forwarded-*, WebSocket relayed"
+}
+
+client -> direct.echo: "hello, echo, ws"
+client -> proxied.front: "hello, echo, ws"
+
+cpu: "cpu.stat of each service,\nbefore and after each run" {shape: page}
+cpu -> direct.echo: {style.stroke-dash: 3}
+cpu -> proxied.front: {style.stroke-dash: 3}
+cpu -> proxied.echo: {style.stroke-dash: 3}

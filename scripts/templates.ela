@@ -1,0 +1,36 @@
+# The templates suite: a template engine rendering one template many times, on one CPU (cpu 2),
+# three runs after a warm-up.
+#
+#   text   odin-text's text_template: an order's mail of 20 items, 100,000 renders
+#
+# The runs go to results/templates/<UTC minute>.tsv (bench.results_file), and the median of each three is printed.
+import "bench.ela"
+
+HEADER :: ["template", "run", "renders", "rate", "ns", "bytes"]
+
+# Every template, then the table.
+proc run_all()
+	b = bench.bin()
+	out = bench.results_file("templates", "", $HEADER)
+	n = bench.scaled(100_000)
+	prog = "$b/templates-text"
+	if not bench.smoke()
+		taskset -c 2 $prog ${$n // 10} > /dev/null
+	end if
+	for r in range(1, bench.runs() + 1)
+		f = str.fields($(taskset -c 2 $prog $n))
+		bench.results_add($out, ["text", $r, $n, str.trim_suffix($f[0], "/s"), $f[2], $f[4]])
+	end for
+	echo "templates: $out"
+	summary($out)
+end proc
+
+# A templates results file as a Markdown table: the median run of each template, by rate.
+proc summary(file_path: string)
+	echo bench.md_row(["template", "renders/s", "ns a render", "bytes a render"])
+	echo bench.md_row(["---", "---", "---", "---"])
+	for g in bench.group(bench.read_tsv($file_path), ["template"])
+		m = bench.median_row($g[1])
+		echo bench.md_row([$m["template"], "$m['rate']/s", "$m['ns'] ns", $m["bytes"]])
+	end for
+end proc

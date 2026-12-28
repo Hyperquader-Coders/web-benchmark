@@ -1,0 +1,444 @@
+# The servers suite: odin-web's server beside Go's net/http and Node's http, each in a service held
+# to a pod's CPU limit, measured part by part (PARTS, every part unless named):
+#
+#   hello    the hello handler, 300,000 requests at 16, 64 and 256 in flight (hello-16, hello-64,
+#            hello-256)
+#   one      the hello handler, 20,000 requests one at a time (hello-1), and 10,000 on a new
+#            connection each, 16 in flight (hello-new)
+#   app      the SQLite loads (session, read, write: 300,000 at 16, 64 and 256 in flight) and the
+#            file loads (download, upload: 64 MiB, 4 at a time, 40 of them); odin-web-slow,
+#            odin-web with its upload route marked slow, the upload alone
+#   tls      the app servers over HTTPS: up (GET /, 30,000, 16 in flight), up-new (the same on a
+#            new connection each, 10,000), download and upload; named only, odin-web-gnutls and
+#            odin-web-ktls, odin-web with kernel TLS held off and held on by GnuTLS's config,
+#            where odin-web takes the config unauthed-gnutls-1 installs
+#   probe    the app servers under two loads, each with a probe beside it as a kubelet's (GET
+#            /health every 100 ms on a new connection, failed past 1 s): cpu (GET /cpu, 2,000, 16
+#            in flight) and slow (GET /slow, a call to an upstream that answers after 300 ms,
+#            2,560, 64 in flight); the upstream runs beside the client, on its cpus
+#   uploads  the app servers taking many small uploads at once: PUT /file, 1 MiB each, 10,000 at
+#            64 and 256 in flight (upload1m-64, upload1m-256), with the server's peak memory
+#
+# Each at 500m, 1000m, 2000m and 3000m (probe: 500m and 1000m); QUOTAS="50 100" names others, in
+# percent of a CPU. INFLIGHT="16 64" names the hello, SQLite and uploads loads' numbers in flight.
+# LOADS="download" names the loads of a part to run, by the names the table prints; one that
+# names none of a part's loads stops the part. SERVERS names the servers. PORT names the server's port (18480; the probe's upstream takes the
+# next). Each part's runs go to results/servers/<UTC minute>-<part>.tsv (bench.results_file), and
+# the median of each three is printed as a table. PERF_STAT=1 runs each server under perf stat,
+# counting PERF_EVENTS (bench.perf_events) over its whole life at one pod size, into
+# <results file>-<server>-<quota>.perf beside the results file.
+import "bench.ela"
+
+PARTS :: ["hello", "one", "app", "tls", "probe", "uploads"]
+
+# Node is the suite's own package's, unauthed-nodejs-1, by its full path, as Go's programs are
+# built by unauthed-golang-1's go and the odin-web servers load unauthed-gnutls-1's GnuTLS: every
+# runtime measured is one the farm built, never one the machine's path happens to hold.
+NODE :: "/usr/lib/unauthed-nodejs-1/bin/node"
+
+# The node the node server runs on.
+proc node_program(): string
+	return $NODE
+end proc
+
+# What made each of servers for the part name, as a results file's made lines (bench.made_line):
+# its version, as the build wrote it down (bench.built) or as the program says it, and its
+# program. A server whose runtime is not the suite's own package stops the run here, before
+# anything starts.
+proc made_lines(name: string, servers: list): list
+	b = bench.bin()
+	built = bench.built()
+	size = if $name == "hello" or $name == "one"; "hello" else "app"
+	out = []
+	for server in $servers
+		if str.starts_with($server, "odin-web")
+			note = switch $server
+				case "odin-web-gnutls"; ", kernel TLS held off"
+				case "odin-web-ktls"; ", kernel TLS held on"
+				else ""
+			end switch
+			out = list.append($out, bench.odin_web_made($server, "$b/odin-web-$size", $note))
+		else if $server == "go"
+			out = list.append(
+				$out,
+				bench.made_line($server, "Go ${str.trim_prefix($built["go"], "go")}", "$b/go-$size"),
+			)
+		else if $server == "node"
+			if not file.exists($NODE)
+				fail "the node server needs ${NODE}: run-step.ela init-packages installs unauthed-nodejs-1", 2
+			end if
+			version = str.trim_prefix(str.trim($($NODE --version)), "v")
+			out = list.append($out, bench.made_line($server, "Node $version", $NODE))
+		end if
+	end for
+	return $out
+end proc
+
+HEADER :: [
+	"server",
+	"quota",
+	"load",
+	"run",
+	"requests",
+	"rate",
+	"p50_ms",
+	"p99_ms",
+	"bad",
+	"mb_s",
+	"cpu_usec",
+	"probes",
+	"probe_p50_ms",
+	"probe_p99_ms",
+	"probe_max_ms",
+	"probe_fail",
+	"mem_peak_bytes",
+	"other_pct",
+	"mhz",
+]
+
+# Every part PARTS names, in turn.
+proc run_all()
+	parts = bench.words("PARTS", $PARTS)
+	for p in $parts
+		if $p not in $PARTS
+			fail "no part $p: the parts are ${str.join($PARTS, ", ")}", 2
+		end if
+	end for
+	if bench.perf_stat()
+		bench.perf_check()
+	end if
+	for p in $parts
+		part($p)
+	end for
+end proc
+
+# The servers a part measures unless SERVERS names them.
+proc servers_of(name: string): list
+	fallback = if $name == "app"; ["odin-web", "odin-web-slow", "go", "node"] else [
+		"odin-web",
+		"go",
+		"node",
+	]
+	return bench.words("SERVERS", $fallback)
+end proc
+
+# The command that starts server for the part, on addr, with the part's work folder.
+proc start_cmd(name: string, server: string, addr: string, work: string, extra_env: list): list
+	b = bench.bin()
+	top = bench.top()
+	hello = switch $server
+		case "odin-web"; ["$b/odin-web-hello", $addr]
+		case "go"; ["$b/go-hello", $addr]
+		case "node"; [$NODE, "$top/servers/node/hello.js", $addr]
+		else []
+	end switch
+	app = switch $server
+		case "odin-web", "odin-web-gnutls", "odin-web-ktls"; ["$b/odin-web-app", $addr, "$work/run.db", $work]
+		case "odin-web-slow"; ["$b/odin-web-app", $addr, "$work/run.db", $work, "slow"]
+		case "go"; ["$b/go-app", $addr, "$work/run.db", $work]
+		case "node"; [$NODE, "$top/servers/node/app.js", $addr, "$work/run.db", $work]
+		else []
+	end switch
+	cmd = if $name == "hello" or $name == "one"; $hello else $app
+	if len($cmd) == 0
+		fail "the $name part has no server $server", 2
+	end if
+	return list.concat(["env"], $extra_env, $cmd)
+end proc
+
+# The loads of a part for a server: each [name, in flight, requests, client flags], each run
+# three times after a warm-up of its own.
+proc loads(name: string, server: string, inflight: list): list
+	out = []
+	if $name == "hello"
+		for k in $inflight
+			out = list.append($out, ["hello-$k", $k, 300_000, ["-load", "hello", "-c", "$k"]])
+		end for
+	else if $name == "one"
+		out = list.append($out, ["hello-1", 1, 20_000, ["-load", "hello", "-c", "1"]])
+		out = list.append($out, ["hello-new", 16, 10_000, ["-load", "hello", "-new"]])
+	else if $name == "uploads"
+		for k in $inflight
+			out = list.append(
+				$out,
+				["upload1m-$k", $k, 10_000, ["-load", "upload", "-size", "1048576", "-c", "$k"]],
+			)
+		end for
+	else if $name == "probe"
+		out = list.append($out, ["cpu", 16, 2_000, ["-load", "cpu", "-probe", "/health"]])
+		out = list.append(
+			$out,
+			["slow", 64, 2_560, ["-load", "slow", "-c", "64", "-probe", "/health"]],
+		)
+	else if $name == "tls"
+		out = list.append($out, ["up", 16, 30_000, ["-load", "up"]])
+		out = list.append($out, ["up-new", 16, 10_000, ["-load", "up", "-new"]])
+		out = list.append($out, ["download", 4, 40, ["-load", "download", "-c", "4"]])
+		out = list.append($out, ["upload", 4, 40, ["-load", "upload", "-c", "4"]])
+	else
+		sql = if $server == "odin-web-slow"; [] else ["session", "read", "write"]
+		files = if $server == "odin-web-slow"; ["upload"] else ["download", "upload"]
+		for l in $sql
+			for k in $inflight
+				out = list.append($out, ["$l-$k", $k, 300_000, ["-load", $l, "-c", "$k"]])
+			end for
+		end for
+		for l in $files
+			out = list.append($out, [$l, 4, 40, ["-load", $l, "-c", "4"]])
+		end for
+	end if
+	return $out
+end proc
+
+# One part: each pod size in turn, each server in turn, started in its service and stopped before
+# the next starts, every load a warm-up and three measured runs.
+proc part(name: string)
+	b = bench.bin()
+	data = "$b/data"
+	port = int(env.get("PORT", "18480"))
+	up_port = $port + 1
+	servers = servers_of($name)
+	default_quotas = if $name == "probe"; ["50", "100"] else ["50", "100", "200", "300"]
+	quotas = bench.words("QUOTAS", $default_quotas)
+	default_inflight = if $name == "uploads"; ["64", "256"] else ["16", "64", "256"]
+	inflight = bench.words("INFLIGHT", $default_inflight)
+	scheme = if $name == "tls"; "https" else "http"
+	ca = if $name == "tls"; ["-ca", "$data/cert.pem"] else []
+	url = "${scheme}://127.0.0.1:$port"
+	tls_env = if $name == "tls"; ["TLS_CERT=$data/cert.pem", "TLS_KEY=$data/key.pem"] else []
+	made = made_lines($name, $servers)
+	work = dir.temp()
+	defer dir.delete($work, recursive = true)
+	# odin-web reads the config unauthed-gnutls-1 installs, which turns kernel TLS on.
+	# odin-web-gnutls is held to the machine's GnuTLS config, which leaves it off, and
+	# odin-web-ktls to unauthed-gnutls-1's by name, so those two differ in that alone.
+	plain = if file.exists("/etc/gnutls/config"); file.read("/etc/gnutls/config") else ""
+	file.write("$work/gnutls-plain.conf", $plain)
+	# A defer inside the if would stop the upstream as the if ends; a unit never started stops
+	# as no error.
+	upstream = bench.unit_name("upstream")
+	defer bench.unit_stop($upstream)
+	if $name == "probe"
+		bench.unit_start(
+			$upstream,
+			0,
+			bench.client_cpus(),
+			["$b/upstream", "127.0.0.1:$up_port"],
+			"/dev/null",
+		)
+		if not bench.answers("http://127.0.0.1:$up_port", [], "5s")
+			fail "the upstream never answered on $up_port"
+		end if
+	end if
+	out = bench.results_file("servers", $name, $HEADER, $made)
+	stamp = path.base($out)
+	for quota in $quotas
+		for server in $servers
+			if $name != "hello" and $name != "one"
+				file.copy("$data/seed.db", "$work/run.db")
+				file.copy("$data/download.bin", "$work/download.bin")
+				for f in ["$work/run.db-wal", "$work/run.db-shm"]
+					if file.exists($f)
+						file.delete($f)
+					end if
+				end for
+			end if
+			extra = list.concat($tls_env, ["UPSTREAM=http://127.0.0.1:$up_port"])
+			if $server == "odin-web-gnutls"
+				extra = list.concat(
+					$extra,
+					["GNUTLS_SYSTEM_PRIORITY_FILE=$work/gnutls-plain.conf"],
+				)
+			else if $server == "odin-web-ktls"
+				extra = list.concat(
+					$extra,
+					["GNUTLS_SYSTEM_PRIORITY_FILE=${bench.gnutls_lib()}/config"],
+				)
+			end if
+			cmd = start_cmd($name, $server, "127.0.0.1:$port", $work, $extra)
+			measure(
+				$name,
+				$server,
+				int($quota),
+				$cmd,
+				$url,
+				$ca,
+				$inflight,
+				$out,
+				str.trim_suffix($stamp, ".tsv"),
+			)
+		end for
+	end for
+	echo "servers $name: $out"
+	summary($out)
+end proc
+
+# One server at one pod size: started in its service, every load measured, then stopped.
+proc measure(
+	name: string,
+	server: string,
+	quota: number,
+	cmd: list,
+	url: string,
+	ca: list,
+	inflight: list,
+	out: string,
+	stamp: string,
+)
+	unit = bench.unit_name($server)
+	err_file = "${bench.logs()}/${stamp}-${server}-${quota}.err"
+	bench.port_free($url, $ca)
+	cpus = bench.service_cpus($quota, 0)
+	run_cmd = $cmd
+	props = []
+	if bench.perf_stat()
+		perf_file = "${path.dir($out)}/${stamp}-${server}-${quota}.perf"
+		run_cmd = bench.perf_wrap($cmd, $perf_file)
+		props = bench.perf_props()
+	end if
+	bench.unit_start($unit, $quota, $cpus, $run_cmd, $err_file, $props)
+	defer bench.unit_stop($unit)
+	bench.wait_ready($url, $ca, $err_file)
+	mem = ["-mem", "${bench.unit_dir($unit)}/memory.stat"]
+	wanted = bench.words("LOADS", [])
+	chosen = for l in loads($name, $server, $inflight) when len($wanted) == 0 or $l[0] in $wanted; $l
+	if len($chosen) == 0
+		fail "LOADS names no load of part $name for $server", 2
+	end if
+	for l in $chosen
+		n = bench.scaled($l[2])
+		if not bench.smoke()
+			warm = switch $l[0]
+				case "cpu"; 50
+				case "slow"; 128
+				else max([$n // 10, 4])
+			end switch
+			warm_cmd = bench.client(list.concat($l[3], $ca, ["-n", "$warm", $url]), $cpus)
+			$warm_cmd > /dev/null
+		end if
+		for r in range(1, bench.runs() + 1)
+			before = bench.cpu_usec($unit)
+			b0 = bench.busy_usec()
+			cmd = bench.client(list.concat($l[3], $ca, $mem, ["-n", "$n", $url]), $cpus)
+			line = $($cmd)
+			b1 = bench.busy_usec()
+			used = bench.cpu_usec($unit) - $before
+			f = bench.parse_line($line)
+			other = bench.other_pct($b0, $b1, $used, $n / float($f["rate"]))
+			bench.busy_warn("$server ${quota}% $l[0] run $r", $other)
+			bench.results_add(
+				$out,
+				[
+					$server,
+					$quota,
+					$l[0],
+					$r,
+					$n,
+					$f["rate"],
+					$f["p50"],
+					$f["p99"],
+					$f["bad"],
+					$f["mb_s"],
+					$used,
+					$f["probes"],
+					$f["probe_p50"],
+					$f["probe_p99"],
+					$f["probe_max"],
+					$f["probe_fail"],
+					$f["mem_peak"],
+					text.number($other, 1, group = false),
+					$f["mhz"],
+				],
+			)
+		end for
+	end for
+end proc
+
+# The columns of a part's table, by what its rows hold: a probed run adds its probes' p99 and
+# longest and the probes that failed, an uploads run the server's peak memory.
+proc table_head(rows: list): list
+	probed = false
+	uploads = false
+	for r in $rows
+		probed = $probed or $r["probes"] != ""
+		uploads = $uploads or str.starts_with($r["load"], "upload1m-")
+	end for
+	head = ["load", "CPUs", "server", "rate", "spread", "p99", "CPU"]
+	if $probed
+		return list.append($head, "probe p99", "probe max", "probes failed", "bad")
+	end if
+	if $uploads
+		return list.append($head, "peak", "bad")
+	end if
+	return list.append($head, "bad")
+end proc
+
+# The column a load's three runs are ordered by, the figure its row prints: MB/s for a load that
+# moves bytes, which answers a few whole requests a second so that its runs' rates tie, and the
+# rate otherwise.
+proc pace_column(load: string): string
+	moves_bytes = $load == "download" or $load == "upload" or str.starts_with($load, "upload1m-")
+	return if $moves_bytes; "mb_s" else "rate"
+end proc
+
+# One table row's cells by their column's name, from the three runs of one server, pod size and
+# load: the median run by the load's pace_column (bench.median_row), its rate, the spread of the
+# three runs in that column (bench.spread), its p99, and the server's CPU per request (µs); for
+# a file load its MB/s and the server's CPU per GB moved (ms), for a small upload its rate and
+# MB/s, CPU per GB and the server's peak memory (MiB). A probed run adds its probes' p99 and
+# longest, and the probes that failed. A column the run has nothing for is "".
+proc figures(runs: list): map
+	by = pace_column($runs[0]["load"])
+	m = bench.median_row($runs, by = $by)
+	reqs = float($m["requests"])
+	cpu = float($m["cpu_usec"])
+	load = $m["load"]
+	bad = if int($m["bad"]) > 0; $m["bad"] else ""
+	out = {
+		"load": $load,
+		"CPUs": "${int(float($m['quota']) * 10)}m",
+		"server": $m["server"],
+		"rate": "$m['rate']/s",
+		"spread": bench.spread($runs, by = $by),
+		"p99": "$m['p99_ms'] ms",
+		"CPU": "${text.number($cpu / $reqs, 1)} µs/req",
+		"peak": "",
+		"probe p99": "",
+		"probe max": "",
+		"probes failed": "",
+		"bad": $bad,
+	}
+	if str.starts_with($load, "upload1m-")
+		gb = $reqs * 1_048_576 / 1_000_000_000
+		out["rate"] = "$m['rate']/s, $m['mb_s'] MB/s"
+		out["CPU"] = "${text.number($cpu / 1000 / $gb, 0)} ms/GB"
+		out["peak"] = "${text.number(float($m['mem_peak_bytes']) / 1_048_576, 0)} MiB"
+	else if $load == "download" or $load == "upload"
+		gb = $reqs * 64 * 1_048_576 / 1_000_000_000
+		out["rate"] = "$m['mb_s'] MB/s"
+		out["CPU"] = "${text.number($cpu / 1000 / $gb, 0)} ms/GB"
+	end if
+	if $m["probes"] != ""
+		out["probe p99"] = "$m['probe_p99_ms'] ms"
+		out["probe max"] = "$m['probe_max_ms'] ms"
+		out["probes failed"] = "$m['probe_fail'] of $m['probes']"
+	end if
+	return $out
+end proc
+
+# What made each server of a servers results file (its made lines), then the file as a Markdown
+# table: a row a server, quota and load, in the order the file holds them (table_head, figures).
+# scripts/passes-table.ela prints the tables of two or more passes.
+proc summary(file_path: string)
+	bench.made_print($file_path)
+	rows = bench.read_tsv($file_path)
+	head = table_head($rows)
+	echo bench.md_row($head)
+	rule = for h in $head; "---"
+	echo bench.md_row($rule)
+	for g in bench.group($rows, ["load", "quota", "server"])
+		f = figures($g[1])
+		cells = for h in $head; $f[$h]
+		echo bench.md_row($cells)
+	end for
+end proc

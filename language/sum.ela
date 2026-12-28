@@ -1,0 +1,6 @@
+# The language suite's additions case in ela: the whole numbers below 1,000,000 added up.
+n = 0
+for i in range(1000000)
+	n = $n + $i
+end for
+echo $n

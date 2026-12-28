@@ -1,0 +1,258 @@
+# The proxy suite: odin-web's web_reverse in front of proxy/echo, against proxy/echo direct, each
+# program in a service of its own held to a pod's CPU limit (500m unless QUOTAS names others).
+# Every answer is checked against its request (the client's -check), and the suite fails when any
+# run had a wrong, cut or dropped answer, once every run's figures are written.
+#
+#   hello  GET /w/<k>, 100,000 requests, its body checked to name /w/<k>
+#   echo   POST /echo, 16 KiB from a random place, 20,000 requests, the same bytes back
+#   ws     a WebSocket a sender, 100,000 messages of 1 KiB, each echoed and compared
+#
+# each at 16 and 64 in flight (INFLIGHT names others), over HTTP and HTTPS (SCHEMES): direct, the
+# client to proxy/echo; through the proxy, the client to proxy/front, which forwards to
+# proxy/echo over plain HTTP. LOADS names some loads. PORT names proxy/echo's port (18480;
+# proxy/front takes the next). The runs go to results/proxy/<UTC minute>.tsv, and a table of the
+# median of each three, direct beside proxied, is printed.
+import "bench.ela"
+
+LOADS :: {
+	"hello": [100_000, ["-load", "hello"]],
+	"echo": [20_000, ["-load", "echo", "-size", "16384"]],
+	"ws": [100_000, ["-load", "ws", "-size", "1024"]],
+}
+
+HEADER :: [
+	"path",
+	"scheme",
+	"quota",
+	"load",
+	"inflight",
+	"run",
+	"requests",
+	"rate",
+	"p50_ms",
+	"p99_ms",
+	"bad",
+	"mb_s",
+	"server_cpu_usec",
+	"proxy_cpu_usec",
+	"other_pct",
+	"mhz",
+]
+
+# The whole suite, then its table; fails when any run had a bad answer.
+proc run_all()
+	data = "${bench.bin()}/data"
+	port = int(env.get("PORT", "18480"))
+	quotas = bench.words("QUOTAS", ["50"])
+	schemes = bench.words("SCHEMES", ["http", "https"])
+	loads = bench.words("LOADS", ["hello", "echo", "ws"])
+	inflight = bench.words("INFLIGHT", ["16", "64"])
+	for l in $loads
+		if $l not in $LOADS
+			fail "no load $l: the loads are ${str.join(map.keys($LOADS), ", ")}", 2
+		end if
+	end for
+	b = bench.bin()
+	made = [bench.odin_web_made("proxy-echo", "$b/proxy-echo"), bench.odin_web_made("proxy-front", "$b/proxy-front")]
+	out = bench.results_file("proxy", "", $HEADER, $made)
+	stamp = str.trim_suffix(path.base($out), ".tsv")
+	for quota in $quotas
+		for scheme in $schemes
+			for way in ["direct", "proxy"]
+				measure($way, $scheme, int($quota), $loads, $inflight, $port, $data, $out, $stamp)
+			end for
+		end for
+	end for
+	echo "proxy: $out"
+	summary($out)
+	bad = for r in bench.read_tsv($out) when int($r["bad"]) > 0; "$r['path'] $r['scheme'] $r['load']-$r['inflight'] run $r['run']: $r['bad'] bad"
+	if len($bad) > 0
+		fail "wrong or dropped answers (the logs in build/logs/ say what each was):\n${str.join($bad, "\n")}"
+	end if
+end proc
+
+# One way at one pod size and scheme: proxy/echo started in its service, and proxy/front in its
+# own in front of it for the proxied way; every load measured, then both stopped.
+proc measure(
+	way: string,
+	scheme: string,
+	quota: number,
+	loads: list,
+	inflight: list,
+	port: number,
+	data: string,
+	out: string,
+	stamp: string,
+)
+	b = bench.bin()
+	tls = ["TLS_CERT=$data/cert.pem", "TLS_KEY=$data/key.pem"]
+	ca = if $scheme == "https"; ["-ca", "$data/cert.pem"] else []
+	echo_url = "http://127.0.0.1:$port"
+	front_port = $port + 1
+	# Direct, proxy/echo serves the scheme itself; proxied, proxy/front does and asks
+	# proxy/echo over plain HTTP.
+	echo_env = if $way == "direct" and $scheme == "https"; $tls else []
+	echo_ca = if $way == "direct"; $ca else []
+	if $way == "direct"
+		echo_url = "${scheme}://127.0.0.1:$port"
+	end if
+	url = if $way == "direct"; $echo_url else "${scheme}://127.0.0.1:$front_port"
+	logs = bench.logs()
+	server = bench.unit_name("echo")
+	server_err = "$logs/${stamp}-${way}-${scheme}-${quota}-echo.err"
+	bench.port_free($echo_url, $echo_ca)
+	cpus = bench.service_cpus($quota, 0)
+	bench.unit_start(
+		$server,
+		$quota,
+		$cpus,
+		list.concat(["env"], $echo_env, ["$b/proxy-echo", "127.0.0.1:$port"]),
+		$server_err,
+	)
+	defer bench.unit_stop($server)
+	bench.wait_ready($echo_url, $echo_ca, $server_err)
+	front = ""
+	front_err = ""
+	if $way == "proxy"
+		front = bench.unit_name("front")
+		front_err = "$logs/${stamp}-${way}-${scheme}-${quota}-front.err"
+		front_env = if $scheme == "https"; $tls else []
+		bench.port_free($url, $ca)
+		cmd = list.concat(
+			["env"],
+			$front_env,
+			["$b/proxy-front", "127.0.0.1:$front_port", "http://127.0.0.1:$port"],
+		)
+		front_cpus = bench.service_cpus($quota, 1)
+		bench.unit_start($front, $quota, $front_cpus, $cmd, $front_err)
+		cpus = "${cpus},${front_cpus}"
+	end if
+	defer stop_front($front)
+	if $way == "proxy"
+		bench.wait_ready($url, $ca, $front_err)
+	end if
+	for l in $loads
+		n = bench.scaled($LOADS[$l][0], least = 100)
+		flags = $LOADS[$l][1]
+		for k in $inflight
+			if not bench.smoke()
+				warm = bench.client(
+					list.concat($flags, $ca, ["-check", "-c", $k, "-n", "${$n // 10}", $url]),
+					$cpus,
+				)
+				$warm > /dev/null
+			end if
+			for r in range(1, bench.runs() + 1)
+				s0 = bench.cpu_usec($server)
+				p0 = if $front != ""; bench.cpu_usec($front) else 0
+				b0 = bench.busy_usec()
+				why = "$logs/${stamp}-${way}-${scheme}-${quota}-${l}-${k}-${r}.why"
+				cmd = bench.client(
+					list.concat($flags, $ca, ["-check", "-why", "-c", $k, "-n", "$n", $url]),
+					$cpus,
+				)
+				line = $($cmd 2> $why)
+				b1 = bench.busy_usec()
+				s1 = bench.cpu_usec($server)
+				p1 = if $front != ""; bench.cpu_usec($front) else 0
+				f = bench.parse_line($line)
+				other = bench.other_pct($b0, $b1, $s1 - $s0 + $p1 - $p0, $n / float($f["rate"]))
+				bench.busy_warn("$way $scheme ${quota}% $l-$k run $r", $other)
+				if $f["bad"] == 0
+					file.delete($why)
+				end if
+				proxy_cpu = if $front != ""; $p1 - $p0 else ""
+				bench.results_add(
+					$out,
+					[
+						$way,
+						$scheme,
+						$quota,
+						$l,
+						$k,
+						$r,
+						$n,
+						$f["rate"],
+						$f["p50"],
+						$f["p99"],
+						$f["bad"],
+						$f["mb_s"],
+						$s1 - $s0,
+						$proxy_cpu,
+						text.number($other, 1, group = false),
+						$f["mhz"],
+					],
+				)
+			end for
+		end for
+	end for
+end proc
+
+# Stops proxy/front's service, when one was started.
+proc stop_front(unit: string)
+	if $unit != ""
+		bench.unit_stop($unit)
+	end if
+end proc
+
+# A proxy results file as a Markdown table: for each scheme, load and number in flight at each pod
+# size, the median run direct and proxied, by rate: the rate, the spread of each way's three
+# runs' rates (bench.spread), p50 and p99, the server's and the
+# proxy's CPU per request (µs), and the proxy's cost, what the proxied run's p50 adds and the
+# share of the direct rate it keeps.
+proc summary(file_path: string)
+	bench.made_print($file_path)
+	rows = bench.read_tsv($file_path)
+	head = [
+		"load",
+		"scheme",
+		"CPUs",
+		"in flight",
+		"direct",
+		"proxied",
+		"kept",
+		"spread direct",
+		"spread proxied",
+		"p50 direct",
+		"p50 proxied",
+		"p99 direct",
+		"p99 proxied",
+		"server CPU",
+		"proxy CPU",
+		"bad",
+	]
+	echo bench.md_row($head)
+	rule = for h in $head; "---"
+	echo bench.md_row($rule)
+	groups = bench.group($rows, ["load", "scheme", "quota", "inflight"])
+	for g in $groups
+		direct = for r in $g[1] when $r["path"] == "direct"; $r
+		proxied = for r in $g[1] when $r["path"] == "proxy"; $r
+		if len($direct) == 0 or len($proxied) == 0
+			continue
+		end if
+		d = bench.median_row($direct)
+		p = bench.median_row($proxied)
+		reqs = float($p["requests"])
+		kept = float($p["rate"]) / float($d["rate"]) * 100
+		bad = int($d["bad"]) + int($p["bad"])
+		echo bench.md_row([
+			$d["load"],
+			$d["scheme"],
+			"${int(float($d['quota']) * 10)}m",
+			$d["inflight"],
+			"$d['rate']/s",
+			"$p['rate']/s",
+			"${text.number($kept, 0)} %",
+			bench.spread($direct),
+			bench.spread($proxied),
+			"$d['p50_ms'] ms",
+			"$p['p50_ms'] ms",
+			"$d['p99_ms'] ms",
+			"$p['p99_ms'] ms",
+			"${text.number(float($p['server_cpu_usec']) / $reqs, 1)} µs/req",
+			"${text.number(float($p['proxy_cpu_usec']) / $reqs, 1)} µs/req",
+			if $bad > 0; "$bad" else "",
+		])
+	end for
+end proc

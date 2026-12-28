@@ -1,0 +1,223 @@
+#!/usr/bin/env ela
+# test-settings.ela: the suites' settings. BIN and RESULTS name their folders, below the
+# repository's top unless absolute; a run's results file never takes a name a file holds, and
+# never overwrites one; MEASURED_ELA names the ela the language suite measures, ELA its fallback;
+# PERF_STAT=1 wraps a server's command in perf stat; the node server runs on unauthed-nodejs-1's
+# node whatever the PATH holds; SERVER_HOLD names how a server is held to cpus; a build folder
+# says what built it, and a results file carries it. A unit running under perf stat is
+# scripts/test-perf-unit.ela's, the desk's check-perf-unit step.
+import "bench.ela"
+import "language.ela"
+import "servers.ela"
+
+proc expect(what, got, want)
+	if $got != $want
+		fail "test-settings: $what is $got, not $want"
+	end if
+end proc
+
+# Clears every setting the test reads, so the caller's own do not count.
+proc clear()
+	for name in [
+		"BIN",
+		"RESULTS",
+		"SMOKE",
+		"MEASURED_ELA",
+		"ELA",
+		"PERF_STAT",
+		"PERF_EVENTS",
+		"SERVER_HOLD",
+		"SERVER_CPUS",
+	]
+		env.remove($name)
+	end for
+end proc
+
+proc folders(top: string)
+	clear()
+	expect("bin() unset", bench.bin(), "$top/build")
+	env.BIN = "build/alt"
+	expect("bin() relative", bench.bin(), "$top/build/alt")
+	env.BIN = "/srv/bin"
+	expect("bin() absolute", bench.bin(), "/srv/bin")
+	clear()
+	expect("results_dir() unset", bench.results_dir("servers"), "$top/results/servers")
+	env.SMOKE = "1"
+	expect("results_dir() smoke", bench.results_dir("servers"), "$top/build/smoke/servers")
+	env.RESULTS = "/srv/results"
+	expect("results_dir() smoke with RESULTS", bench.results_dir("proxy"), "/srv/results/proxy")
+	env.SMOKE = ""
+	env.RESULTS = "build/mine"
+	expect("results_dir() relative", bench.results_dir("proxy"), "$top/build/mine/proxy")
+	clear()
+end proc
+
+proc names()
+	work = dir.temp()
+	defer dir.delete($work, recursive = true)
+	seen = []
+	for i in range(0, 4)
+		name = bench.results_name($work, "-hello")
+		if $name in $seen
+			fail "test-settings: results_name gave $name twice"
+		end if
+		if not str.ends_with($name, "-hello.tsv")
+			fail "test-settings: results_name gave $name, which lacks its part"
+		end if
+		bench.create_new($name, "run $i\n")
+		seen = list.append($seen, $name)
+	end for
+	err = try bench.create_new($seen[0], "over\n")
+	if $err == null
+		fail "test-settings: create_new overwrote $seen[0]"
+	end if
+	expect("the first results file", file.read($seen[0]), "run 0\n")
+	left = for f in dir.walk($work) when str.ends_with($f, ".new"); $f
+	expect("files left by create_new", len($left), 0)
+end proc
+
+proc measured()
+	clear()
+	expect("measured_ela() unset", language.measured_ela(), path.program("ela"))
+	env.ELA = "/opt/ela-runner"
+	expect("measured_ela() with ELA", language.measured_ela(), "/opt/ela-runner")
+	env.MEASURED_ELA = "/opt/ela-measured"
+	expect("measured_ela() with both", language.measured_ela(), "/opt/ela-measured")
+	clear()
+end proc
+
+proc perf()
+	clear()
+	expect("perf_stat() unset", bench.perf_stat(), false)
+	events = str.split(bench.perf_events(), ",")
+	for e in $events
+		if not str.ends_with($e, ":u")
+			fail "test-settings: the default event $e is not user-only"
+		end if
+	end for
+	env.PERF_EVENTS = "instructions:u"
+	cmd = bench.perf_wrap(["env", "A=1", "/usr/bin/true"], "/srv/r.perf")
+	want = [
+		path.program("perf"),
+		"stat",
+		"-x,",
+		"-o",
+		"/srv/r.perf",
+		"-e",
+		"instructions:u",
+		"--",
+		"env",
+		"A=1",
+		"/usr/bin/true",
+	]
+	expect("perf_wrap()", $cmd, $want)
+	expect("perf_props()", bench.perf_props(), ["-p", "KillSignal=SIGINT"])
+	clear()
+
+end proc
+
+# The node server's program is unauthed-nodejs-1's by its full path: a node put first on the
+# PATH is found there and is not what a server starts with.
+proc node_of_the_package()
+	clear()
+	work = dir.temp()
+	defer dir.delete($work, recursive = true)
+	file.write("$work/node", "#!/bin/sh\nexit 1\n")
+	file.chmod("$work/node", "755")
+	with env.PATH = "${work}:${env.get("PATH")}"
+		expect("the PATH's node", path.program("node"), "$work/node")
+		expect("node_program()", servers.node_program(), "/usr/lib/unauthed-nodejs-1/bin/node")
+		for part in ["hello", "app"]
+			cmd = servers.start_cmd($part, "node", "127.0.0.1:1", $work, [])
+			expect("the node the $part part starts", $cmd[1], "/usr/lib/unauthed-nodejs-1/bin/node")
+		end for
+	end with
+end proc
+
+# SERVER_HOLD: a server is held to its quota's cpus unless it says pool, and to nothing else.
+proc holds()
+	clear()
+	env.SERVER_CPUS = "0,2,4,6"
+	expect("service_cpus() at 200", bench.service_cpus(200, 0), "0,2")
+	expect("service_cpus() at 50", bench.service_cpus(50, 0), "0")
+	env.SERVER_HOLD = "pool"
+	expect("service_cpus() at 200, the pool", bench.service_cpus(200, 0), "0,2,4,6")
+	expect("service_cpus() at 50, the pool", bench.service_cpus(50, 0), "0,2,4,6")
+	_, err = try bench.service_cpus(50, 1)
+	if $err == null
+		fail "test-settings: the pool took a second service"
+	end if
+	env.SERVER_HOLD = "some"
+	_, err = try bench.service_cpus(50, 0)
+	if $err == null
+		fail "test-settings: SERVER_HOLD=some was taken"
+	end if
+	clear()
+end proc
+
+# A build folder that does not say what built its programs is refused; one that does gives it by
+# name, and a results file carries each made line between the machine's line and the header.
+proc built_and_made()
+	clear()
+	work = dir.temp()
+	defer dir.delete($work, recursive = true)
+	env.BIN = $work
+	_, err = try bench.built()
+	if $err == null
+		fail "test-settings: a build folder with no built.tsv was taken"
+	end if
+	file.write("$work/built.tsv", "odin-web\t0f4c079, built by fitz 0.1.0-14\ngo\tgo1.27.5\n")
+	expect("built()", bench.built(), {"odin-web": "0f4c079, built by fitz 0.1.0-14", "go": "go1.27.5"})
+	env.RESULTS = "$work/results"
+	expect(
+		"made_line() below the top",
+		bench.made_line("go", "go1.27.5", "${bench.top()}/build/go-hello"),
+		"# made\tgo\tgo1.27.5\tbuild/go-hello\n",
+	)
+	made = [bench.made_line("go", "go1.27.5", "$work/go-hello")]
+	out = bench.results_file("servers", "hello", ["server", "rate"], $made)
+	lines = str.lines(file.read($out))
+	expect("a results file's lines", len($lines), 3)
+	expect("its made line", $lines[1], "# made\tgo\tgo1.27.5\t$work/go-hello")
+	expect("its header", $lines[2], "server\trate")
+	expect("read_made()", bench.read_made($out), [["go", "go1.27.5", "$work/go-hello"]])
+	expect("read_tsv() past the notes", bench.read_tsv($out), [])
+	file.write("$work/built.tsv", "odin-web\tno commit, built by fitz 0.1.0-14\ngo\tgo1.27.5\n")
+	_, nerr = try bench.odin_web_made("odin-web", "$work/odin-web-hello")
+	if $nerr == null
+		fail "test-settings: an odin-web with no commit was taken to be measured"
+	end if
+	bare = bench.results_file("servers", "one", ["server", "rate"])
+	err = try bench.made_print($bare)
+	if $err == null
+		fail "test-settings: a table was printed from a results file that names no version"
+	end if
+	clear()
+end proc
+
+# The machine line where a cpu has no clock settings, as in a sandbox: "-" for each, never a
+# failure, so a results file is written there too.
+proc machine_without_a_governor()
+	clear()
+	env.SERVER_CPUS = "4095"
+	line = bench.machine()
+	if not str.starts_with($line, "governor -, energy preference -, ")
+		fail "test-settings: the machine line of a cpu with no governor is: $line"
+	end if
+	clear()
+end proc
+
+@main
+@help("tests the suites' settings: BIN, RESULTS, the results file's name, MEASURED_ELA, PERF_STAT, the node server's program, SERVER_HOLD, what built a folder")
+proc test_settings()
+	top = path.dir(path.dir(reflect.script()))
+	folders($top)
+	names()
+	measured()
+	perf()
+	node_of_the_package()
+	holds()
+	built_and_made()
+	machine_without_a_governor()
+	echo "test-settings: passed"
+end proc

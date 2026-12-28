@@ -1,0 +1,77 @@
+# The language suite: the same small jobs in bash, Python and ela, each case's three programs run
+# turn about 15 times on one CPU (cpu 2), the median wall time of each kept. The programs are in
+# language/; MEASURED_ELA names the ela measured (measured_ela()).
+#
+#   start-up    an empty program: bash -c '', python3 -c '', ela -c ''
+#   file modes  the mode of one file, 1,000 times (modes.sh, modes.py, modes.ela)
+#   additions   the whole numbers below 1,000,000 added up (sum.sh, sum.py, sum.ela)
+#
+# The rounds go to results/language/<UTC minute>.tsv (bench.results_file), and the medians are printed as a table.
+import "bench.ela"
+
+HEADER :: ["case", "language", "round", "ms"]
+
+LANGUAGES :: ["bash", "python", "ela"]
+
+# The ela measured: MEASURED_ELA, else ELA, the one that runs the suite (run.ela), else the
+# PATH's.
+proc measured_ela(): string
+	return env.get("MEASURED_ELA", env.get("ELA", path.program("ela")))
+end proc
+
+# Every case, then the table.
+proc run_all()
+	lang = "${bench.top()}/language"
+	ela = measured_ela()
+	cases = [
+		["start-up", [["bash", "-c", ""], ["python3", "-c", ""], [$ela, "-c", ""]]],
+		[
+			"file modes",
+			[["bash", "$lang/modes.sh"], ["python3", "$lang/modes.py"], [$ela, "$lang/modes.ela"]],
+		],
+		[
+			"additions",
+			[["bash", "$lang/sum.sh"], ["python3", "$lang/sum.py"], [$ela, "$lang/sum.ela"]],
+		],
+	]
+	rounds = if bench.smoke(); 3 else 15
+	out = bench.results_file("language", "", $HEADER)
+	work = dir.temp()
+	defer dir.delete($work, recursive = true)
+	file.write("$work/f", "")
+	here = path.real(".")
+	cd $work
+	defer cd $here
+	for c in $cases
+		for round in range(1, $rounds + 1)
+			for i, cmd in $c[1]
+				pinned = list.concat(["taskset", "-c", "2"], $cmd)
+				t = time.now()
+				$pinned > /dev/null
+				ms = time.since($t) * 1000
+				bench.results_add(
+					$out,
+					[$c[0], $LANGUAGES[$i], $round, text.number($ms, 2, group = false)],
+				)
+			end for
+		end for
+	end for
+	echo "language: $out"
+	summary($out)
+end proc
+
+# A language results file as a Markdown table: each case's median wall time in each language.
+proc summary(file_path: string)
+	rows = bench.read_tsv($file_path)
+	echo bench.md_row(list.concat(["case"], $LANGUAGES))
+	echo bench.md_row(["---", "---", "---", "---"])
+	for g in bench.group($rows, ["case"])
+		cells = [$g[1][0]["case"]]
+		for l in $LANGUAGES
+			times = for r in $g[1] when $r["language"] == $l; float($r["ms"])
+			sorted = list.sort($times)
+			cells = list.append($cells, "${text.number($sorted[len($sorted) // 2], 1)} ms")
+		end for
+		echo bench.md_row($cells)
+	end for
+end proc

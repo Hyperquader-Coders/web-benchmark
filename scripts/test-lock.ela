@@ -1,0 +1,50 @@
+#!/usr/bin/env ela
+# test-lock.ela: run.ela waits while another run holds the lock, says so once, and writes no
+# results until it has the lock. The lock is held by the flock this script runs itself under
+# (--inside), and run.ela gives up its wait after a second (BENCHMARKS_LOCK_WAIT), so no run is
+# left waiting.
+struct Opts
+	@flag
+	@help("the lock is held: run the test")
+	inside: bool
+end struct
+
+proc results(top: string): number
+	files = dir.walk("$top/results")
+	tsv = for f in $files when str.ends_with($f, ".tsv"); $f
+	return len($tsv)
+end proc
+
+@main
+@help("tests that run.ela waits for another run's lock")
+proc test_lock(opts: Opts)
+	top = path.dir(path.dir(reflect.script()))
+	ela = env.get("ELA", path.program("ela"))
+
+	if not $opts.inside
+		work = dir.temp()
+		defer dir.delete($work, recursive = true)
+		env.BENCHMARKS_LOCK = "$work/lock"
+		env.BENCHMARKS_LOCK_WAIT = "1"
+		flock "$work/lock" $ela ${reflect.script()} --inside
+		exit 0
+	end if
+
+	before = results($top)
+	out, err = try $($ela "$top/scripts/run.ela" servers 2>&1)
+	after = results($top)
+	if $err == null
+		fail "test-lock: run did not wait for the lock\n$out"
+	end if
+	if not error.is($err, 75)
+		fail "test-lock: run did not wait for the lock: $err\n$out"
+	end if
+	waits = for line in str.lines($out) when "waits for another benchmark" in $line; $line
+	if len($waits) != 1
+		fail "test-lock: run did not say once that it waits\n$out"
+	end if
+	if $after != $before
+		fail "test-lock: run wrote results before it had the lock"
+	end if
+	echo "test-lock: passed"
+end proc

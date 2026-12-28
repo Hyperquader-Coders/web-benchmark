@@ -1,0 +1,194 @@
+#!/usr/bin/env ela
+# passes-table.ela PASS PASS [PASS ...]: the servers suite's tables from two or more passes, as
+# Markdown on standard output. Each PASS is the folder of one pass's results files
+# (build/LABEL-n-results/servers as run-passes.ela writes it, or results/servers/pass-n as kept).
+#
+# It prints what made each server, when each pass was measured and on what machine, then a table
+# a part: a row a load, pod size and server, and in each figure's cell one value a pass, in the
+# passes' order, with " / " between them. A pass is never averaged with another and never left
+# out: a row the passes disagree on shows both (docs/SERVERS.md, Passes on a held desk). A part
+# measured with every server on all the servers' cpus (SERVER_HOLD=pool) is a table of its own.
+#
+# OMIT names loads to leave out of the tables, by the names a table prints, and the output says
+# which. Passes that name two versions of one server print no table.
+import "bench.ela"
+import "servers.ela"
+
+# What a cell says for a pass that did not measure its row.
+NOT_RUN :: "not run"
+
+struct Opts
+	@arg
+	@help("the passes' results folders, in the passes' order")
+	passes: list
+end struct
+
+# A results file's part: what its name ends with, after the stamp.
+proc part_of(file_path: string): string
+	name = str.trim_suffix(path.base($file_path), ".tsv")
+	return list.tail(str.split($name, "-"), 1)[0]
+end proc
+
+# A results file's stamp, the UTC minute its run started: what its name starts with.
+proc stamp_of(file_path: string): string
+	m, _ = re.find(path.base($file_path), `^\d{4}-\d{2}-\d{2}T\d{4,6}Z`)
+	if len($m) == 0
+		fail "$file_path: a results file's name starts with its UTC minute", 2
+	end if
+	return $m[0]
+end proc
+
+# A results file's machine line, its first, without the load average of its moment.
+proc machine_of(file_path: string): string
+	first = str.lines(file.read($file_path))[0]
+	settings, _, _ = str.cut(str.trim_prefix($first, "# "), ", load average")
+	return $settings
+end proc
+
+# The table a results file's rows belong to, as its heading names it: its part, and apart from it
+# the same part measured with every server on all the servers' cpus.
+proc table_of(file_path: string): string
+	if bench.hold_words("pool") in machine_of($file_path)
+		return "`${part_of($file_path)}`, each server on all the servers' cpus"
+	end if
+	return "`${part_of($file_path)}`"
+end proc
+
+# A pass's rows of one table as a map from "load, quota, server" to that row's three runs.
+proc runs_by_row(rows: list): map
+	out = {}
+	for g in bench.group($rows, ["load", "quota", "server"])
+		out[$g[0]] = $g[1]
+	end for
+	return $out
+end proc
+
+# The values of one column of rows, each once, in the order first met.
+proc values_of(rows: list, column: string): list
+	all = for r in $rows; $r[$column]
+	return list.unique($all)
+end proc
+
+# One table's rows: for each load, pod size and server, each figure once a pass.
+proc table_print(passes: list, omit: list)
+	all = []
+	for rows in $passes
+		all = list.concat($all, $rows)
+	end for
+	head = servers.table_head($all)
+	echo bench.md_row($head)
+	rule = for h in $head; "---"
+	echo bench.md_row($rule)
+	by_row = for rows in $passes; runs_by_row($rows)
+	sizes = for q in values_of($all, "quota"); int($q)
+	for load in values_of($all, "load")
+		if $load in $omit
+			continue
+		end if
+		for quota in list.sort($sizes)
+			for server in values_of($all, "server")
+				key = "${load}\t${quota}\t${server}"
+				per_pass = for runs in $by_row; if $key in $runs; servers.figures($runs[$key]) else null
+				measured = for f in $per_pass when $f != null; $f
+				if len($measured) == 0
+					continue
+				end if
+				cells = []
+				for h in $head
+					if $h in ["load", "CPUs", "server"]
+						cells = list.append($cells, $measured[0][$h])
+						continue
+					end if
+					said = for f in $per_pass; if $f == null; $NOT_RUN else $f[$h]
+					filled = for s in $said when $s != ""; $s
+					if len($filled) == 0
+						cells = list.append($cells, "")
+						continue
+					end if
+					if $h == "bad"
+						said = for s in $said; if $s == ""; "0" else $s
+					end if
+					cells = list.append($cells, str.join($said, " / "))
+				end for
+				echo bench.md_row($cells)
+			end for
+		end for
+	end for
+end proc
+
+@main
+@help("prints the servers suite's tables from two or more passes' results folders")
+proc passes_table(opts: Opts)
+	if len($opts.passes) < 2
+		fail "usage: passes-table.ela PASS PASS [PASS ...], each the folder of a pass's results files", 2
+	end if
+	omit = bench.words("OMIT", [])
+	names = []
+	tables = {}
+	made = []
+	versions = {}
+	machines = []
+	measured = []
+	for i, folder in $opts.passes
+		files = list.sort(path.glob("$folder/*.tsv"))
+		if len($files) == 0
+			fail "$folder holds no results file", 2
+		end if
+		stamps = for f in $files; stamp_of($f)
+		measured = list.append(
+			$measured,
+			[$i + 1, len($files), $stamps[0], $stamps[len($stamps) - 1]],
+		)
+		for f in $files
+			for m in bench.read_made($f)
+				if $m[0] in $versions and $versions[$m[0]] != $m[1]
+					fail "$f: $m[0] is \"$m[1]\" here and \"$versions[$m[0]]\" in another file: passes of two versions make no table", 2
+				end if
+				versions[$m[0]] = $m[1]
+				if $m not in $made
+					made = list.append($made, $m)
+				end if
+			end for
+			machines = list.unique(list.append($machines, machine_of($f)))
+			name = table_of($f)
+			if $name not in $tables
+				names = list.append($names, $name)
+				tables[$name] = for p in $opts.passes; []
+			end if
+			per_pass = $tables[$name]
+			per_pass[$i] = list.concat($per_pass[$i], bench.read_tsv($f))
+			tables[$name] = $per_pass
+		end for
+	end for
+	if len($made) == 0
+		fail "the passes name no version of what they measured (no # made line): no table is printed", 2
+	end if
+
+	echo bench.md_row(["measured", "version", "program"])
+	echo bench.md_row(["---", "---", "---"])
+	for m in $made
+		echo bench.md_row($m)
+	end for
+	echo ""
+	echo bench.md_row(["pass", "results files", "first started", "last started"])
+	echo bench.md_row(["---", "---", "---", "---"])
+	for m in $measured
+		echo bench.md_row($m)
+	end for
+	echo ""
+	echo bench.md_row(["machine"])
+	echo bench.md_row(["---"])
+	for m in $machines
+		echo bench.md_row(["`${m}`"])
+	end for
+	if len($omit) > 0
+		echo ""
+		echo "Left out of the tables: ${str.join($omit, ", ")}."
+	end if
+	for name in $names
+		echo ""
+		echo "### $name"
+		echo ""
+		table_print($tables[$name], $omit)
+	end for
+end proc

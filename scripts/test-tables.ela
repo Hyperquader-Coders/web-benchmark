@@ -1,0 +1,126 @@
+#!/usr/bin/env ela
+# test-tables.ela: the servers suite's tables. Of a load's three runs a table shows the median
+# run by the figure its row prints, MB/s where the load moves bytes and the rate otherwise, and
+# of runs that tie the earliest; the spread is worked on that same figure. passes-table.ela says each figure once
+# a pass, leaves out what OMIT names, keeps a part measured on all the servers' cpus apart, and
+# prints no table of passes that name two versions of one server.
+import "bench.ela"
+import "servers.ela"
+
+proc expect(what, got, want)
+	if $got != $want
+		fail "test-tables: $what is $got, not $want"
+	end if
+end proc
+
+# One run's row as a results file holds it: every column "" but those given.
+proc run_row(server: string, load: string, nth: number, rate: string, mb_s: string, p99: string): map
+	row = {}
+	for name in $servers.HEADER
+		row[$name] = ""
+	end for
+	row["server"] = $server
+	row["quota"] = "50"
+	row["load"] = $load
+	row["run"] = "$nth"
+	row["requests"] = if $mb_s == "0.0"; "300000" else "40"
+	row["rate"] = $rate
+	row["p99_ms"] = $p99
+	row["bad"] = "0"
+	row["mb_s"] = $mb_s
+	row["cpu_usec"] = "1000000"
+	row["other_pct"] = "0.0"
+	return $row
+end proc
+
+# A results file of rows, headed as a run heads it: the machine line, what made its server, and
+# the columns.
+proc results_write(file_path: string, held: string, version: string, rows: list)
+	machine = "governor powersave, servers on cpus 0,2,4,6, ${bench.hold_words($held)}, client on 8-15, awake 23, load average 0.50 0.40 0.30"
+	made = bench.made_line("odin-web", $version, "build/odin-web-app")
+	text = "# ${machine}\n${made}${str.join($servers.HEADER, "\t")}\n"
+	for r in $rows
+		cells = for name in $servers.HEADER; $r[$name]
+		text = "${text}${str.join($cells, "\t")}\n"
+	end for
+	dir.create(path.dir($file_path))
+	file.write($file_path, $text)
+end proc
+
+# A file load's runs tie on whole requests a second: the median run and the spread are its
+# MB/s's, never the first of the ties.
+proc file_load()
+	runs = [
+		run_row("odin-web", "upload", 1, "11", "726.5", "458.26"),
+		run_row("odin-web", "upload", 2, "11", "769.6", "410.12"),
+		run_row("odin-web", "upload", 3, "11", "761.4", "413.53"),
+	]
+	expect("a file load's column", servers.pace_column("upload"), "mb_s")
+	expect("a small upload's column", servers.pace_column("upload1m-64"), "mb_s")
+	expect("the median run by MB/s", bench.median_row($runs, by = "mb_s")["run"], "3")
+	expect("the spread by MB/s", bench.spread($runs, by = "mb_s"), "5.7 %")
+	expect("a file load's rate cell", servers.figures($runs)["rate"], "761.4 MB/s")
+	expect("a file load's spread cell", servers.figures($runs)["spread"], "5.7 %")
+end proc
+
+# A request load is ordered by its rate, and of two runs at the median rate the earlier is shown.
+proc request_load()
+	runs = [
+		run_row("odin-web", "session-256", 1, "37062", "0.0", "54.37"),
+		run_row("odin-web", "session-256", 2, "37151", "0.0", "54.39"),
+		run_row("odin-web", "session-256", 3, "37151", "0.0", "54.44"),
+	]
+	expect("a request load's column", servers.pace_column("session-256"), "rate")
+	expect("a request load's median run", bench.median_row($runs)["run"], "2")
+	expect("a request load's spread", bench.spread($runs), "0.2 %")
+	expect("a request load's rate cell", servers.figures($runs)["rate"], "37151/s")
+	busy = run_row("odin-web", "session-256", 3, "37151", "0.0", "54.44")
+	busy["other_pct"] = "7.0"
+	expect("a spread with a marked run", bench.spread([$runs[0], $runs[1], $busy]), "0.2 %, busy")
+end proc
+
+# Two passes: each figure is said once a pass, a load OMIT names is left out and said so, and
+# the part measured with every server on all the servers' cpus is a table of its own.
+proc passes(script: string)
+	work = dir.temp()
+	defer dir.delete($work, recursive = true)
+	version = "odin-web 0000000, built by fitz 0.1.0-1"
+	for n, rate in ["63768", "63257"]
+		pass = $n + 1
+		hello = for nth in [1, 2, 3]; run_row("odin-web", "hello-16", $nth, $rate, "0.0", "0.15")
+		write = for nth in [1, 2, 3]; run_row("odin-web", "write-16", $nth, "9000", "0.0", "2.00")
+		pool = for nth in [1, 2, 3]; run_row("odin-web", "hello-16", $nth, "70000", "0.0", "0.10")
+		results_write("$work/pass-$pass/2026-12-28T1000Z-hello.tsv", "quota", $version, list.concat($hello, $write))
+		results_write("$work/pass-$pass/2026-12-28T1010Z-hello.tsv", "pool", $version, $pool)
+	end for
+	out = ""
+	with env.OMIT = "write-16"
+		out = $(ela $script "$work/pass-1" "$work/pass-2")
+	end with
+	lines = str.lines($out)
+	want = "| hello-16 | 500m | odin-web | 63768/s / 63257/s | 0.0 % / 0.0 % | 0.15 ms / 0.15 ms | 3.3 µs/req / 3.3 µs/req |  |"
+	expect("the row of two passes", $want in $lines, true)
+	expect("a table of the pool's own", "### `hello`, each server on all the servers' cpus" in $lines, true)
+	expect(
+		"the pool's row",
+		"| hello-16 | 500m | odin-web | 70000/s / 70000/s | 0.0 % / 0.0 % | 0.10 ms / 0.10 ms | 3.3 µs/req / 3.3 µs/req |  |" in $lines,
+		true,
+	)
+	left_in = for l in $lines when str.starts_with($l, "| write-16"); $l
+	expect("rows of a load OMIT names", len($left_in), 0)
+	expect("what was left out is said", "Left out of the tables: write-16." in $lines, true)
+	named = for l in $lines when $version in $l; $l
+	expect("the version is said once", len($named), 1)
+
+	results_write("$work/pass-2/2026-12-28T1020Z-hello.tsv", "quota", "odin-web 1111111, built by fitz 0.1.0-1", [])
+	_, err = try $(ela $script "$work/pass-1" "$work/pass-2" 2>&1)
+	if $err == null
+		fail "test-tables: passes that name two versions of odin-web printed a table"
+	end if
+	expect("the exit status for two versions", $err.code, 2)
+end proc
+
+file_load()
+request_load()
+passes("${path.dir(reflect.script())}/passes-table.ela")
+echo "test-tables: passed"

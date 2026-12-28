@@ -1,0 +1,16 @@
+# governor powersave, energy preference balance_performance, turbo on, servers on cpus 0,2,4,6, each held to all of them, client on 8-15, awake 23, load average 5.42 4.87 3.94
+# made	odin-web	odin-web 0f4c079, built by fitz 0.1.0-14, GnuTLS 3.8.13-5 (/usr/lib/unauthed-gnutls-1/libgnutls.so.30)	build/e9-main/odin-web-hello
+# made	go	Go 1.27.5	build/e9-main/go-hello
+server	quota	load	run	requests	rate	p50_ms	p99_ms	bad	mb_s	cpu_usec	probes	probe_p50_ms	probe_p99_ms	probe_max_ms	probe_fail	mem_peak_bytes	other_pct	mhz
+odin-web	200	hello-16	1	300000	218951	0.07	0.09	0	0.0	2718519						1441792	0.0	2729
+odin-web	200	hello-16	2	300000	213989	0.07	0.10	0	0.0	2773199						1441792	0.0	2968
+odin-web	200	hello-16	3	300000	220101	0.07	0.10	0	0.0	2698457						1449984	0.0	2823
+odin-web	200	hello-64	1	300000	215499	0.29	0.35	0	0.0	2762728						1626112	0.0	2961
+odin-web	200	hello-64	2	300000	217923	0.28	0.33	0	0.0	2726666						1818624	0.0	2754
+odin-web	200	hello-64	3	300000	217563	0.29	0.34	0	0.0	2736045						1679360	0.0	2991
+go	200	hello-16	1	300000	208258	0.06	0.20	0	0.0	2862285						6889472	0.0	3318
+go	200	hello-16	2	300000	206847	0.07	0.21	0	0.0	2875146						7368704	0.0	3220
+go	200	hello-16	3	300000	206414	0.07	0.21	0	0.0	2881828						7368704	0.0	3090
+go	200	hello-64	1	300000	203736	0.27	0.88	0	0.0	2913871						8126464	0.0	3010
+go	200	hello-64	2	300000	207280	0.26	0.84	0	0.0	2871192						7716864	0.0	3040
+go	200	hello-64	3	300000	204759	0.27	0.89	0	0.0	2894476						7634944	0.0	2935

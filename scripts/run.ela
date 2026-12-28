@@ -1,0 +1,79 @@
+#!/usr/bin/env ela
+# run.ela SUITE: runs one suite, servers, proxy, templates or language, or all of them in that
+# order, with the built programs in BIN (build/ unless set) and its results in RESULTS
+# (results/ unless set; bench.results_dir). One run at a time on the machine,
+# from any checkout: a run holds BENCHMARKS_LOCK (default $XDG_RUNTIME_DIR/benchmarks.lock) for
+# its whole length through flock, and a second waits for it and says so once, as the two would
+# share the port and the cpus. BENCHMARKS_LOCK_WAIT gives up the wait after that many seconds,
+# exit 75, for the lock's test. ELA names the ela that runs this script again under flock, the
+# PATH's unless set. Before the servers and proxy suites it checks the machine
+# (bench.machine_check), and for them it keeps one cpu awake (bench.awake_start). Each suite's
+# settings are in its own file beside this one.
+import "bench.ela"
+import "servers.ela"
+import "proxy.ela"
+import "templates.ela"
+import "language.ela"
+
+SUITES :: ["servers", "proxy", "templates", "language"]
+
+struct Opts
+	@flag
+	@help("the lock is held already, by the flock this script runs itself under")
+	locked: bool
+	@arg
+	@help("the suite: servers, proxy, templates, language, or all")
+	words: list
+end struct
+
+@main
+@help("runs one benchmark suite, or all, one run at a time on the machine")
+proc run_suite(opts: Opts)
+	if len($opts.words) != 1 or ($opts.words[0] not in $SUITES and $opts.words[0] != "all")
+		fail "usage: run.ela servers|proxy|templates|language|all", 2
+	end if
+	suite = $opts.words[0]
+
+	if not $opts.locked
+		lock = env.get("BENCHMARKS_LOCK", "${env.get("XDG_RUNTIME_DIR", "/tmp")}/benchmarks.lock")
+		me = reflect.script()
+		ela = env.get("ELA", path.program("ela"))
+		err = try flock -n -E 75 $lock $ela $me --locked $suite
+		if $err == null
+			exit 0
+		end if
+		if not error.is($err, 75)
+			exit $err.code
+		end if
+		warn "run: waits for another benchmark to finish ($lock)"
+		give_up = env.get("BENCHMARKS_LOCK_WAIT")
+		wait_for = if $give_up == ""; [] else ["-w", $give_up]
+		err = try flock -E 75 $wait_for $lock $ela $me --locked $suite
+		if $err != null
+			exit $err.code
+		end if
+		exit 0
+	end if
+
+	awake = ""
+	if $suite == "servers" or $suite == "proxy" or $suite == "all"
+		awake = bench.awake_start()
+	end if
+	defer bench.unit_stop($awake)
+	for s in $SUITES
+		if $suite == $s or $suite == "all"
+			switch $s
+			case "servers"
+				bench.machine_check()
+				servers.run_all()
+			case "proxy"
+				bench.machine_check()
+				proxy.run_all()
+			case "templates"
+				templates.run_all()
+			case "language"
+				language.run_all()
+			end switch
+		end if
+	end for
+end proc

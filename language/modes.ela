@@ -1,0 +1,6 @@
+# The language suite's file modes case in ela: the mode of the file f, 1,000 times.
+m = ""
+for i in range(1000)
+	m = file.mode("f")
+end for
+echo $m
